@@ -19,7 +19,7 @@ var redactTable = []struct{ in, want string }{
 	{"AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI aws s3 ls", "AWS_SECRET_ACCESS_KEY=*** aws s3 ls"},
 	{"DB_PASSWORD=pa55 ./run", "DB_PASSWORD=*** ./run"},
 	{"mysql -uroot -psup3rs3cret db", "mysql -uroot -p*** db"},
-	{"-psecret first", "-p*** first"},
+	{"-psecret first", "-psecret first"}, // -p is a password only to mysql & co.
 	{"psql --password=letmein", "psql --password=***"},
 	{"login --password letmein", "login --password ***"},
 	{`curl -H "Authorization: token zzz999" https://x`, `curl -H "Authorization: ***" https://x`},
@@ -69,7 +69,8 @@ var redactTable = []struct{ in, want string }{
 	{"password =foo bar", "password =*** bar"},
 	{"Authorization: Bearer x\nnext line", "Authorization: ***\nnext line"},
 	{"curl -uadmin:pw x", "curl -uadmin:*** x"},
-	{"a=1 SECRET_KEY=x -pz https://u:p@h sk-abcdefghijk", "a=1 SECRET_KEY=*** -p*** https://u:***@h sk-***"},
+	{"a=1 SECRET_KEY=x -pz https://u:p@h sk-abcdefghijk", "a=1 SECRET_KEY=*** -pz https://u:***@h sk-***"},
+	{"a=1 SECRET_KEY=x && mysql -pz https://u:p@h sk-abcdefghijk", "a=1 SECRET_KEY=*** && mysql -p*** https://u:***@h sk-***"},
 	// private keys drop the entry
 	{"echo '-----BEGIN RSA PRIVATE KEY----- MIIE' > k", ""},
 	{"-----BEGIN OPENSSH PRIVATE KEY-----", ""},
@@ -80,6 +81,54 @@ var redactTable = []struct{ in, want string }{
 	{"ls -la", "ls -la"},
 	{"git push origin main", "git push origin main"},
 	{"-----BEGIN CERTIFICATE-----", "-----BEGIN CERTIFICATE-----"},
+	// NAME=value by name: *_KEY, PASS, CREDENTIAL, PRIVATE_KEY
+	{"export X_KEY='a b' next", "export X_KEY=*** next"},
+	{"STRIPE_KEY=sk_live_x ./run", "STRIPE_KEY=*** ./run"},
+	{"PRIVATE_KEY=abc123 deploy", "PRIVATE_KEY=*** deploy"},
+	{"export privatekey=abc", "export privatekey=***"},
+	{"pass=hunter2 x", "pass=*** x"},
+	{"export GCP_CREDENTIALS=/k.json", "export GCP_CREDENTIALS=***"},
+	{"export Db_Passwd=x", "export Db_Passwd=***"},
+	{"MONKEY=banana make", "MONKEY=banana make"},
+	// long flags
+	{"az login --client-secret abc", "az login --client-secret ***"},
+	{"az login --client-secret=abc", "az login --client-secret=***"},
+	{"x --private-key abc y", "x --private-key *** y"},
+	{"x --private-key-file k.pem", "x --private-key-file k.pem"},
+	// short password flags, only inside their command
+	{"mysql -uroot -p'a b' db", "mysql -uroot -p*** db"},
+	{"mysql -h h -p db", "mysql -h h -p db"},
+	{"sudo mysqldump -psecret db > d.sql", "sudo mysqldump -p*** db > d.sql"},
+	{"env mariadb -pabc", "env mariadb -p***"},
+	{"cd x; mysqladmin -pabc status", "cd x; mysqladmin -p*** status"},
+	{"echo mysql -pabc", "echo mysql -pabc"},
+	{"sshpass -p hunter2 ssh h", "sshpass -p *** ssh h"},
+	{"sshpass -phunter2 ssh h", "sshpass -p*** ssh h"},
+	{"openssl enc -aes-256-cbc -k pw -in f", "openssl enc -aes-256-cbc -k *** -in f"},
+	{"openssl enc -d -pass pass:pw -in f", "openssl enc -d -pass pass:*** -in f"},
+	{"openssl pkcs12 -passin pass:'a b' -passout pass:c", "openssl pkcs12 -passin pass:*** -passout pass:***"},
+	{"curl -k https://x", "curl -k https://x"},
+	{"ls -plah", "ls -plah"},
+	{"tar -pxf a.tar", "tar -pxf a.tar"},
+	{"docker run -p8080:80 nginx", "docker run -p8080:80 nginx"},
+	{"ssh -p2222 host", "ssh -p2222 host"},
+	{"ls -p && mysql -pz", "ls -p && mysql -p***"},
+	// cookies
+	{"Cookie: session=abc123", "Cookie: ***"},
+	{`curl -H "Cookie: session=abc; id=2" https://x`, `curl -H "Cookie: ***" https://x`},
+	{`curl -H 'cookie:sid=x' https://x`, `curl -H 'cookie:***' https://x`},
+	// URL credentials with "/" in the password
+	{"psql postgres://u:p/ss@h/db", "psql postgres://u:***@h/db"},
+	{"psql postgres://u:p/ss@h/a@b", "psql postgres://u:***@h/a@b"},
+	{"curl http://host:8080/path@x", "curl http://host:8080/path@x"},
+	{"curl https://u:p@h/a@b", "curl https://u:***@h/a@b"},
+	// prose: only a word with a digit or a non-letter, or after : or =
+	{"fix password reset flow", "fix password reset flow"},
+	{"Password Reset page", "Password Reset page"},
+	{"password: reset", "password: ***"},
+	{"the passwd is s3cret!", "the passwd is s3cret!"},
+	{"try password p@ss now", "try password *** now"},
+	{"PASSWORD hunter2", "PASSWORD ***"},
 }
 
 func TestRedactTable(t *testing.T) {

@@ -45,21 +45,30 @@ _tsn_redact() {
   # A value: a quoted string (spaces allowed) plus what is glued to it, or a
   # run of non-space characters. Used as a pattern through ${~v}.
   local v='(("[^"]#"|'$q'[^'$q']#'$q')[^[:space:]]#|[^[:space:]]##)'
+  # A command word: the entry's start or after ; & | ( or a newline, then
+  # any sudo/env; the command runs to the next of those.
+  local cs='((#s)|[;&|('$nl'])[[:space:]]#((sudo|env)[[:space:]]##)#'
+  local cr='[[:space:]][^;&|'$nl']#'
   local c=" $1"
   if [[ $c == *-----BEGIN\ [A-Z0-9\ ]#PRIVATE\ KEY-----* ]]; then
     REPLY=
     return
   fi
   c=${c//eyJ[A-Za-z0-9_-]##.[A-Za-z0-9_-]##.[A-Za-z0-9_-]##/eyJ***}
-  c=${c//(#bi)((authorization|[A-Za-z0-9-]#-(token|key))[[:space:]]#:[[:space:]]#)[^\"\'$nl]##/${match[1]}***}
+  c=${c//(#bi)((authorization|cookie|[A-Za-z0-9-]#-(token|key))[[:space:]]#:[[:space:]]#)[^\"\'$nl]##/${match[1]}***}
   c=${c//(#bi)(bearer[[:space:]]##)[^[:space:]\"\']##/${match[1]}***}
-  c=${c//(#bi)([A-Za-z0-9_]#(token|secret|password|passwd|api(_|)key)[A-Za-z0-9_]#=)${~v}/${match[1]}***}
-  c=${c//(#bi)(--(password|token|secret|api-key|apikey|access-key|auth|pass)(=|[[:space:]]##))${~v}/${match[1]}***}
+  c=${c//(#bi)([A-Za-z0-9_]#((token|secret|pass|credential|api(_|)key|private(_|)key)[A-Za-z0-9_]#|_key)=)${~v}/${match[1]}***}
+  c=${c//(#bi)(--(password|token|secret|client-secret|private-key|api-key|apikey|access-key|auth|pass)(=|[[:space:]]##))${~v}/${match[1]}***}
+  c=${c//(#b)([[:space:]]-pass(in|out|)[[:space:]]##pass:)${~v}/${match[1]}***}
   c=${c//(#b)([[:space:]](-u|--user)(=|[[:space:]]##|)[^[:space:]:\"\']##:)${~v}/${match[1]}***}
-  c=${c//(#b)([[:space:]]-p)[^[:space:]]##/${match[1]}***}
+  # A short flag is a password only inside its command (namer.cmdRedactions).
+  c=${c//(#b)(${~cs}(mysql|mariadb|mysqldump|mysqladmin)${~cr})/${match[1]//(#b)([[:space:]]-p)${~v}/${match[1]}***}}
+  c=${c//(#b)(${~cs}sshpass${~cr})/${match[1]//(#b)([[:space:]]-p([[:space:]]##|))${~v}/${match[1]}***}}
+  c=${c//(#b)(${~cs}openssl${~cr})/${match[1]//(#b)([[:space:]]-[kK][[:space:]]##)${~v}/${match[1]}***}}
   c=${c//(#bi)((aws_secret_access_key|aws_session_token)[[:space:]]##)${~v}/${match[1]}***}
-  c=${c//(#b)([A-Za-z][A-Za-z0-9+.-]#:\/\/[^[:space:]\/@:]##:)[^[:space:]\/@]##@/${match[1]}***@}
-  c=${c//(#bi)((password|passwd)([[:space:]]#[:=][[:space:]]#|[[:space:]]##))((\"[^\"]#\"|\'[^\']#\')[^[:space:]]#|[^[:space:]:=][^[:space:]]#)/${match[1]}***}
+  c=${c//(#b)([A-Za-z][A-Za-z0-9+.-]#:\/\/[^[:space:]\/@:]##:)([^[:space:]\/@]##|[^[:space:]\/@]#[^[:space:]\/@0-9][^[:space:]\/@]#\/[^[:space:]@]#)@/${match[1]}***@}
+  c=${c//(#b)(((#i)(password|passwd))[[:space:]]#[:=][[:space:]]#)((\"[^\"]#\"|\'[^\']#\')[^[:space:]]#|[^[:space:]:=][^[:space:]]#)/${match[1]}***}
+  c=${c//(#b)(((#i)(password|passwd))[[:space:]]##)((\"[^\"]#\"|\'[^\']#\')[^[:space:]]#|[^[:space:]:=A-Za-z][^[:space:]]#|[A-Za-z]##[^[:space:]A-Za-z][^[:space:]]#)/${match[1]}***}
   c=${c//(#b)(AKIA|ASIA)[0-9A-Z](#c16)/${match[1]}***}
   c=${c//(#b)([^A-Za-z0-9])sk-[A-Za-z0-9_-](#c8,)/${match[1]}sk-***}
   c=${c//github_pat_[A-Za-z0-9_](#c20,)/github_pat_***}

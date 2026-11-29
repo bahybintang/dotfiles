@@ -67,7 +67,9 @@ func Main(args []string) int {
 	}
 	unlock, waited, ok := lockWindow(socket, win, lockWait)
 	if !ok {
-		return 0 // another run held the window for lockWait: it has the newer input
+		// The holder outlived a full model call plus slack: it is stuck, and
+		// a later trigger will name the window.
+		return 0
 	}
 	defer unlock()
 
@@ -239,8 +241,12 @@ func inputHash(in Input) string {
 	return hex.EncodeToString(h[:8])
 }
 
-// lockWait is how long a run waits for another run on the same window.
-const lockWait = 3 * time.Second
+// lockWait is how long a run waits for another run on the same window. The
+// holder started first, so it has the OLDER input; the waiter must outlast a
+// whole model call rather than be dropped. Once it has the lock it re-reads
+// @name_input and proceeds only if its own input differs (or --force). Runs
+// are detached background processes, so waiting costs nothing.
+const lockWait = ClaudeTimeout + 3*time.Second
 
 // lockWindow takes the per-window lock, waiting up to wait for a running
 // namer. waited reports that another run held it (it may have named from

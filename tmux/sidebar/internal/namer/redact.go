@@ -29,23 +29,28 @@ var redactions = []struct {
 }{
 	// JWT: header.payload.signature
 	{regexp.MustCompile(`eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`), "eyJ***"},
-	// Authorization: ..., X-Api-Key: v, any *-Token: / *-Key: header
-	{regexp.MustCompile(`(?i)((?:authorization|[A-Za-z0-9-]*-(?:token|key))[[:space:]]*:[[:space:]]*)[^"'\n]+`), "${1}***"},
+	// Authorization: ..., Cookie: ..., X-Api-Key: v, any *-Token: / *-Key: header
+	{regexp.MustCompile(`(?i)((?:authorization|cookie|[A-Za-z0-9-]*-(?:token|key))[[:space:]]*:[[:space:]]*)[^"'\n]+`), "${1}***"},
 	{regexp.MustCompile(`(?i)(bearer[[:space:]]+)[^[:space:]"']+`), "${1}***"},
-	// export GITHUB_TOKEN=..., AWS_SECRET_ACCESS_KEY=..., DB_PASSWORD="a b"
-	{regexp.MustCompile(`(?i)([A-Za-z0-9_]*(?:token|secret|password|passwd|api_?key)[A-Za-z0-9_]*=)(?:` + val + `)`), "${1}***"},
-	// --password=x, --token x, --api-key "x y", ...
-	{regexp.MustCompile(`(?i)(--(?:password|token|secret|api-key|apikey|access-key|auth|pass)(?:=|[[:space:]]+))(?:` + val + `)`), "${1}***"},
+	// NAME=value where NAME holds token, secret, pass(word|wd), credential,
+	// api_key or private_key, or ends in _key: GITHUB_TOKEN=..., STRIPE_KEY=...
+	{regexp.MustCompile(`(?i)([A-Za-z0-9_]*(?:(?:token|secret|pass|credential|api_?key|private_?key)[A-Za-z0-9_]*|_key)=)(?:` + val + `)`), "${1}***"},
+	// --password=x, --token x, --client-secret "x y", ...
+	{regexp.MustCompile(`(?i)(--(?:password|token|secret|client-secret|private-key|api-key|apikey|access-key|auth|pass)(?:=|[[:space:]]+))(?:` + val + `)`), "${1}***"},
+	// openssl -pass pass:pw, -passin pass:pw, -passout pass:pw
+	{regexp.MustCompile(`([[:space:]]-pass(?:in|out)?[[:space:]]+pass:)(?:` + val + `)`), "${1}***"},
 	// curl -u user:pw, --user user:pw, --user=user:pw
 	{regexp.MustCompile(`([[:space:]](?:-u|--user)(?:=|[[:space:]]+)?[^[:space:]:"']+:)(?:` + val + `)`), "${1}***"},
-	// mysql -psecret (attached value only; "-p 8080" and "mkdir -p" stay)
-	{regexp.MustCompile(`([[:space:]]-p)[^[:space:]]+`), "${1}***"},
 	// aws configure set aws_secret_access_key v
 	{regexp.MustCompile(`(?i)((?:aws_secret_access_key|aws_session_token)[[:space:]]+)(?:` + val + `)`), "${1}***"},
-	// scheme://user:pw@host
-	{regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://[^[:space:]/@:]+:)[^[:space:]/@]+@`), "${1}***@"},
-	// prose: "password hunter2", "passwd: x"
-	{regexp.MustCompile(`(?i)((?:password|passwd)(?:[[:space:]]*[:=][[:space:]]*|[[:space:]]+))(?:(?:"[^"]*"|'[^']*')[^[:space:]]*|[^[:space:]:=][^[:space:]]*)`), "${1}***"},
+	// scheme://user:pw@host; pw may hold "/" unless the part before it is all
+	// digits (host:8080/path@x is a port and a path, not credentials)
+	{regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://[^[:space:]/@:]+:)(?:[^[:space:]/@]+|[^[:space:]/@]*[^[:space:]/@0-9][^[:space:]/@]*/[^[:space:]@]*)@`), "${1}***@"},
+	// prose: "passwd: x", "password = 'a b'"
+	{regexp.MustCompile(`((?i:password|passwd)[[:space:]]*[:=][[:space:]]*)(?:(?:"[^"]*"|'[^']*')[^[:space:]]*|[^[:space:]:=][^[:space:]]*)`), "${1}***"},
+	// prose: "password hunter2", but not "password reset": the word must
+	// hold a digit or a non-letter
+	{regexp.MustCompile(`((?i:password|passwd)[[:space:]]+)(?:(?:"[^"]*"|'[^']*')[^[:space:]]*|[^[:space:]:=A-Za-z][^[:space:]]*|[A-Za-z]+[^[:space:]A-Za-z][^[:space:]]*)`), "${1}***"},
 	{regexp.MustCompile(`(AKIA|ASIA)[0-9A-Z]{16}`), "${1}***"},
 	{regexp.MustCompile(`([^A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}`), "${1}sk-***"},
 	{regexp.MustCompile(`github_pat_[A-Za-z0-9_]{20,}`), "github_pat_***"},
@@ -54,6 +59,31 @@ var redactions = []struct {
 	{regexp.MustCompile(`xox[abposr]-[A-Za-z0-9-]+`), "xox-***"},
 }
 
+// cmdStart is where a command word starts: the start of the entry or after
+// ; & | ( or a newline, then any sudo/env. A command runs to the next of those.
+const (
+	cmdStart = `(?:^|[;&|(\n])[[:space:]]*(?:(?:sudo|env)[[:space:]]+)*`
+	cmdRest  = `[[:space:]][^;&|\n]*`
+)
+
+// cmdRedactions mask a short flag only inside a command where it takes a
+// password: "-pX" is a password to mysql but not to ls, tar, docker or ssh.
+// They run after the first cmdAfter rules of redactions.
+var cmdRedactions = []struct{ cmd, flag *regexp.Regexp }{
+	// mysql -psecret (attached only: "mysql -p db" prompts)
+	{regexp.MustCompile(cmdStart + `(?:mysql|mariadb|mysqldump|mysqladmin)` + cmdRest),
+		regexp.MustCompile(`([[:space:]]-p)(?:` + val + `)`)},
+	// sshpass -p pw, sshpass -ppw
+	{regexp.MustCompile(cmdStart + `sshpass` + cmdRest),
+		regexp.MustCompile(`([[:space:]]-p(?:[[:space:]]+)?)(?:` + val + `)`)},
+	// openssl enc -k pw (-K hexkey)
+	{regexp.MustCompile(cmdStart + `openssl` + cmdRest),
+		regexp.MustCompile(`([[:space:]]-[kK][[:space:]]+)(?:` + val + `)`)},
+}
+
+// cmdAfter is how many redactions run before cmdRedactions (through -u).
+const cmdAfter = 7
+
 // Redact masks secrets in s. It returns "" when s holds a private key: the
 // entry is dropped, not masked.
 func Redact(s string) string {
@@ -61,7 +91,14 @@ func Redact(s string) string {
 		return ""
 	}
 	s = " " + s
-	for _, r := range redactions {
+	for i, r := range redactions {
+		if i == cmdAfter {
+			for _, c := range cmdRedactions {
+				s = c.cmd.ReplaceAllStringFunc(s, func(m string) string {
+					return c.flag.ReplaceAllString(m, "${1}***")
+				})
+			}
+		}
 		s = r.re.ReplaceAllString(s, r.repl)
 	}
 	return strings.TrimPrefix(s, " ")
