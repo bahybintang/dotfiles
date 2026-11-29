@@ -48,8 +48,13 @@ func (ind *indicator) seen() {
 // act records something the sidebar did: a line in the activity log and
 // the footer's glyph.
 func (s *Sidebar) act(glyph, text string) {
-	namer.LogActivity(glyph, text)
+	s.logAct(glyph, text)
 	s.outcome(glyph)
+}
+
+// logAct writes an activity line without touching the footer.
+func (s *Sidebar) logAct(glyph, text string) {
+	namer.LogActivity(glyph, text)
 	s.logOff = namer.ActivitySize() // our own line: already shown
 	if s.logOpen {
 		s.logLines = append(s.logLines, namer.ActivityLine(time.Now(), glyph, text))
@@ -95,7 +100,8 @@ func (s *Sidebar) readActivity() {
 	}
 }
 
-// running is how many tasks are under way: items being named, a resize.
+// running is how many tasks are under way: items being named, a resize,
+// a scrollback capture once the footer shows it.
 func (s *Sidebar) running() int {
 	n := 0
 	for _, r := range s.rows {
@@ -109,6 +115,9 @@ func (s *Sidebar) running() int {
 		}
 	}
 	if s.dragging {
+		n++
+	}
+	if s.capturing(time.Now()) {
 		n++
 	}
 	return n

@@ -19,6 +19,18 @@ func branchMark(ascii string) string {
 	return "\ue0a0"
 }
 
+// PinMark marks a name the user set by hand (locked: refreshes keep it):
+// the Nerd Font octicon pin U+F435 (in JetBrainsMono Nerd Font; U+2316
+// ⌖ is not), or ⌖ with TMUX_SIDEBAR_ASCII=1.
+var PinMark = pinMark(os.Getenv("TMUX_SIDEBAR_ASCII"))
+
+func pinMark(ascii string) string {
+	if ascii == "1" {
+		return "\u2316"
+	}
+	return "\uf435"
+}
+
 // RuneWidth is the terminal cell width of r (0, 1 or 2). Nerd Font glyphs
 // live in the private use area and count as one cell.
 func RuneWidth(r rune) int {

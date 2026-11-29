@@ -20,6 +20,7 @@ import (
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/settings"
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/tmux"
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/ui"
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/usage"
 )
 
 // Pane widths: ui.CollapsedWidth, and expandedWidth() for the rest.
@@ -109,6 +110,8 @@ type Sidebar struct {
 	settingHover  int               // its line under the pointer, -1 none
 	hoverSettings bool              // the ⚙ button
 	lastRefresh   time.Time         // the last periodic re-name started
+	unlockAsk     time.Time         // "Unlock all": the first Enter, waiting for the second
+	hintUnlockAt  time.Time         // R on a locked row: the hints lead with U
 
 	// A border drag in progress (drag.go): the live width is not taken
 	// from @tmux_sidebar_width until it settles.
@@ -128,13 +131,17 @@ type Sidebar struct {
 	logBack  int // log view: lines up from the newest
 	logLines []string
 	reg      *jobs.Registry
+	use      usageState         // the Claude usage block (usage.go)
+	useWatch *headwatch.Watcher // cswap's cache file
 
 	// Content search (searchdata.go).
 	sdata       *ui.SearchData
 	capStamp    map[string]string // pane: history_size:pane_activity at its last capture
 	transcripts map[string]*search.Transcript
 	searchT     *time.Ticker
-	lastCapture time.Duration
+	capRun      *capJob         // the scrollback capture under way
+	captureC    chan *capResult // delivers it, from off the event loop
+	paneBusy    bool            // a Claude pane is working: the spinner ticks
 	pressed     *press
 	dragTo      int
 	lastClick   click
@@ -156,6 +163,7 @@ type Sidebar struct {
 	kbdAt           time.Time
 	curWin, curPane string
 	curLost         bool   // the cursor's row vanished: no cursor until j/k/gg/G
+	curTop          bool   // a search had no result: the first to appear takes the cursor
 	reqClient       string // the client whose key binding or menu sent this msg
 	search          *ui.Search
 	pendingG        bool      // "g" pressed, waiting for the second
@@ -199,6 +207,7 @@ func RunUI(args []string) int {
 		minuteC:     make(chan struct{}, 1),
 		resolvedC:   make(chan struct{}, 1),
 		transcriptC: make(chan *search.Transcript, 8),
+		captureC:    make(chan *capResult, 4),
 		focusC:      make(chan struct{}, 1),
 		paneSubC:    make(chan struct{}, 1),
 		dragC:       make(chan struct{}, 1),
@@ -259,6 +268,13 @@ func (s *Sidebar) run() (code int) {
 		s.actWatch = w
 		w.Set([]string{namer.ActivityPath()})
 	}
+	s.use.bin = usage.Bin()
+	s.use.c, s.use.dueC = make(chan usageResult, 2), make(chan struct{}, 1)
+	if s.use.bin != "" {
+		if w, err := headwatch.New(); err == nil {
+			s.useWatch = w
+		}
+	}
 	s.init()
 
 	inputC := make(chan []byte, 16)
@@ -290,7 +306,12 @@ func (s *Sidebar) run() (code int) {
 	}
 	sigC := make(chan os.Signal, 4)
 	signal.Notify(sigC, syscall.SIGWINCH, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)
-	var watchC, headC, actWatchC chan struct{}
+	var watchC, headC, actWatchC, useWatchC chan struct{}
+	if s.useWatch != nil {
+		useWatchC = s.useWatch.C
+	}
+	s.watchUsage()
+	s.fetchUsage()
 	if s.actWatch != nil {
 		actWatchC = s.actWatch.C
 	}
@@ -356,6 +377,13 @@ func (s *Sidebar) run() (code int) {
 			s.buildRows() // a branch switch: the rows read HEAD again
 		case <-actWatchC:
 			s.readActivity()
+		case <-useWatchC:
+			s.watchUsage() // the file was replaced: watch the new one
+			s.fetchUsage()
+		case r := <-s.use.c:
+			s.onUsage(r)
+		case <-s.use.dueC:
+			s.onUsageDue()
 		case <-s.actC:
 			// an outcome expired: the redraw below drops it
 		case <-s.dragC:
@@ -379,6 +407,8 @@ func (s *Sidebar) run() (code int) {
 			s.onSearchTick()
 		case t := <-s.transcriptC:
 			s.onTranscript(t)
+		case r := <-s.captureC:
+			s.onCapture(r)
 		case <-spinC:
 			s.spin++
 		}
@@ -525,6 +555,10 @@ func (s *Sidebar) newRegistry() *jobs.Registry {
 		if st, err := os.Stat(cs); err == nil && st.Mode()&0o111 != 0 {
 			s.tm.Run("run -b " + tmux.Quote(tmux.EscapeFormat(tmux.ShellQuote(cs))))
 		}
+		return jobs.Result{}
+	})
+	r.Handle(jobs.ClaudeUsage, func(time.Time, jobs.Conf, bool) jobs.Result {
+		s.fetchUsage() // the fallback when the cache file is not watched
 		return jobs.Result{}
 	})
 	r.Handle(jobs.Clock, func(time.Time, jobs.Conf, bool) jobs.Result { return jobs.Result{} }) // the loop redraws after the tick
@@ -702,6 +736,7 @@ func (s *Sidebar) sync() {
 			break
 		}
 	}
+	s.lockHandRenamed()
 	s.buildRows()
 	s.dropVanished()
 	s.followActive()
@@ -891,8 +926,15 @@ func (s *Sidebar) applySetting(key string) {
 		s.expW = ExpandedWidth(strconv.Itoa(s.cfg.Width))
 	case "jobs." + jobs.CwdBranchWatch, "show_branch":
 		s.applyWatch()
+	case "jobs." + jobs.ClaudeUsage:
+		s.watchUsage()
+		s.fetchUsage()
 	}
 }
+
+// unlockConfirm is how long "Unlock all & refresh names" waits for its
+// second Enter.
+const unlockConfirm = 3 * time.Second
 
 // openSettings shows the settings menu in place of the list.
 func (s *Sidebar) openSettings() {
@@ -913,6 +955,18 @@ func (s *Sidebar) changeSetting(i, dir int) {
 	switch key {
 	case settings.ActionRefreshAll:
 		s.refreshAll()
+		return
+	case settings.ActionUnlockAll:
+		// Asks first: a second Enter on the row within unlockConfirm.
+		if now := time.Now(); now.Sub(s.unlockAsk) < unlockConfirm {
+			s.unlockAsk = time.Time{}
+			s.unlockAll()
+		} else {
+			s.unlockAsk = now
+			if s.actC != nil {
+				time.AfterFunc(unlockConfirm+50*time.Millisecond, func() { signal1(s.actC) })
+			}
+		}
 		return
 	case settings.ActionLog:
 		s.openLog()
@@ -1379,7 +1433,7 @@ func (s *Sidebar) buildRows() {
 	if s.sdata != nil {
 		s.sdata.Ver++ // the rows a search ranks changed
 	}
-	busy := len(busyP) > 0 || s.running() > 0
+	s.paneBusy = len(busyP) > 0
 	for _, r := range s.rows {
 		if prev, ok := s.badges[r.ID]; r.Badge != "" && (!ok || prev != r.Badge) && !r.Active {
 			s.startFlash(r.Badge)
@@ -1389,6 +1443,14 @@ func (s *Sidebar) buildRows() {
 	for _, r := range s.rows {
 		s.badges[r.ID] = r.Badge
 	}
+	s.updateSpin()
+}
+
+// updateSpin runs the spinner tick while anything is working: a Claude
+// pane, a task the footer counts, a scrollback capture (whose glyph
+// shows only once it is slow, so the tick starts with it).
+func (s *Sidebar) updateSpin() {
+	busy := s.paneBusy || s.running() > 0 || s.capRun != nil
 	switch {
 	case busy && s.spinT == nil:
 		s.spinT = time.NewTicker(spinEvery)
@@ -1426,6 +1488,11 @@ func (s *Sidebar) view() ui.View {
 			v.Edit = s.edit
 		}
 	}
+	if s.search != nil && s.sdata != nil {
+		// Before the cursor: it resolves over what the search shows, and
+		// an item matched only by its content is a stop too.
+		v.SearchData = s.sdata
+	}
 	if s.kbd {
 		v.Cursor = s.resolveCursor(v)
 	}
@@ -1441,19 +1508,23 @@ func (s *Sidebar) view() ui.View {
 	if s.setOpen {
 		m := &ui.SettingsMenu{Cursor: s.setCur, Hover: s.settingHover}
 		for _, r := range settings.Rows() {
+			if r.Key == settings.ActionUnlockAll && time.Since(s.unlockAsk) < unlockConfirm {
+				r.Label = "press Enter again to confirm"
+			}
 			m.Labels = append(m.Labels, r.Label)
 			m.Values = append(m.Values, s.cfg.Display(r.Key))
 			m.Headers = append(m.Headers, r.Header())
 		}
 		v.Settings = m
 	}
-	if s.search != nil && s.sdata != nil {
-		v.SearchData = s.sdata
-	}
 	if s.logOpen && !s.setOpen {
 		v.Log = &ui.LogView{Lines: s.logLines, Back: s.logBack}
 	}
 	v.ActRun = s.running()
+	v.HintUnlock = time.Since(s.hintUnlockAt) < hintFor
+	if s.usageOn() {
+		v.Usage = s.use.accts
+	}
 	v.ActGlyph = s.ind.current(time.Now())
 	return v
 }
@@ -1489,7 +1560,13 @@ func (s *Sidebar) resolveCursor(v ui.View) *ui.Cursor {
 	}
 	pick := nav[0]
 	found := false
+	if s.curTop {
+		s.curTop, found = false, true // results appeared: the first
+	}
 	for _, h := range nav {
+		if found {
+			break
+		}
 		if h.Row == i && h.Pane == j {
 			pick, found = h, true
 			break

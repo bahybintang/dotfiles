@@ -29,8 +29,10 @@ const usage = "usage: tmux-sidebar name (--window @N | --pane %N) [--claude-pane
 //	         (@pane_name) from its own recent commands and folder, unless
 //	         @pane_name_locked; in a single-pane window one model call
 //	         names the pane and the window
-//	--force  also name a locked window, and unlock it; rename the pane
-//	         even if it was named for this folder already
+//	--force  a manual trigger (R, the menu): name even if named for this
+//	         folder already, and say why when nothing is called. Never a
+//	         locked (hand-made) name: only the menu's "Unlock & auto-name"
+//	         clears a lock, before it runs this
 //	--auto   shell trigger: skip Claude windows and windows already named
 //	         by a model for the same repo/folder
 //	--print  print the name and the providers tried; change nothing
@@ -42,7 +44,7 @@ const usage = "usage: tmux-sidebar name (--window @N | --pane %N) [--claude-pane
 //	         same; never a locked name
 //
 // The settings file can turn window and shell pane naming off; --force
-// (the menu's "Re-run auto-name") still names.
+// (R, the menu's "Unlock & auto-name") still names.
 func Main(args []string) int {
 	var win, pane, cpane string
 	var force, auto, print, paneOnly, refresh bool
@@ -141,7 +143,10 @@ func Main(args []string) int {
 		r.opts[f[0]] = PaneOpts{Locked: f[4] == "1", Fallback: f[6] == "1", Key: f[7], Input: f[8], Name: f[9]}
 		r.panes = append(r.panes, PaneInfo{ID: f[0], Active: f[1] == "1", Sidebar: f[2] == "1", Pid: pid, Cmd: f[5], Path: f[10]})
 	}
-	if r.locked && !force && !print && cpane == "" && (pane == "" || r.opts[pane].Locked) {
+	if r.locked && !print && cpane == "" && (pane == "" || r.opts[pane].Locked) {
+		if force {
+			LogActivity(GlyphSkip, win+" locked, kept")
+		}
 		return ExitNoCall
 	}
 	if len(r.panes) > 0 && live[r.panes[0].ID] {
@@ -161,7 +166,7 @@ func Main(args []string) int {
 		}
 		r.hasClaude = true
 		if rec, st, ok := ReadRecord(PromptFile(socket, p.ID), p.Pid); ok {
-			r.prompts[p.ID] = PromptEntry{Text: rec.Body, Session: rec.Session, Mod: st.ModTime()}
+			r.prompts[p.ID] = PromptEntry{Text: PromptText(rec.Body), Session: rec.Session, Mod: st.ModTime()}
 		}
 	}
 	home, _ := os.UserHomeDir()
@@ -216,7 +221,7 @@ func Main(args []string) int {
 			}
 		},
 		checked:   markChecked,
-		setWindow: func(res Result, key, hash string) { apply(win, res, key, hash, force) },
+		setWindow: func(res Result, key, hash string) { apply(win, res, key, hash) },
 		setInput:  func(hash string) { tmux.Run("set", "-w", "-t", win, "@name_input", hash) },
 		setShell:  applyShellPane,
 		setClaude: applyPane,
@@ -386,7 +391,8 @@ func (r *run) exec(d deps) int {
 			d.checked(r.spane)
 		}
 	}
-	nameWindow := !(r.locked && !r.force) && !r.paneOnly && (r.autoWin || r.force)
+	// A locked (hand-made) name is never replaced, --force included.
+	nameWindow := !r.locked && !r.paneOnly && (r.autoWin || r.force)
 	if r.auto && !r.force {
 		if r.hasClaude {
 			nameWindow = false // Claude windows are named from the prompt, by the hook
@@ -410,6 +416,12 @@ func (r *run) exec(d deps) int {
 		d.unchanged(r.win)
 		if r.refresh {
 			d.checked(r.win)
+		}
+		if pin.Prompt != "" && in.PromptPane == r.cpane && r.opts[r.cpane].Name == "" {
+			// The window was named from this pane's very prompt: the pane
+			// takes that name too, no call.
+			d.setClaude(r.cpane, Result{Name: r.winName, Provider: "window"}, inputHash(pin))
+			pin = Input{}
 		}
 	}
 	if nameWindow && !r.force && hash == r.lastInput && !r.fallback && pin.Prompt != "" && in.PromptPane != r.cpane {
@@ -520,11 +532,14 @@ func applyShellPane(pane string, res Result, key, hash string) {
 
 // apply renames the window unless someone locked it meanwhile (the model
 // call takes seconds), in one tmux command.
-func apply(win string, res Result, key, hash string, force bool) {
+func apply(win string, res Result, key, hash string) {
 	input := "set -w -t " + win + " @name_input " + tmux.Quote(hash)
 	cmds := []string{
 		"set -w -t " + win + " @name_at " + now(),
 		"rename-window -t " + win + " -- " + tmux.Quote(tmux.EscapeFormat(res.Name)),
+		// What the namer applied: a window name that differs from it was
+		// set by hand outside the sidebar, and the sidebar locks it.
+		"set -w -t " + win + " @name_applied " + tmux.Quote(res.Name),
 		"set -w -t " + win + " automatic-rename off",
 		"set -w -t " + win + " @name_key " + tmux.Quote(key),
 	}
@@ -534,11 +549,6 @@ func apply(win string, res Result, key, hash string, force bool) {
 		cmds = append(cmds, "set -wu -t "+win+" @name_fallback")
 	}
 	cmds = append(cmds, searchOpts("-w", win, "@name", res)...)
-	if force {
-		cmds = append([]string{"set -wu -t " + win + " @name_locked", input}, cmds...)
-		tmux.Run("if-shell", "-F", "1", joinTmux(cmds))
-		return
-	}
 	tmux.Run("if-shell", "-F", "1", input, ";", "if-shell", "-F", "-t", win, "#{@name_locked}", "", joinTmux(cmds))
 }
 

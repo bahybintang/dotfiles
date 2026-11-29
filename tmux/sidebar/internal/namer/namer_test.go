@@ -204,8 +204,13 @@ func TestGatherCommandsAcrossPanes(t *testing.T) {
 	if got := strings.Join(in.Commands, "|"); got != "a1|b3|a5|export X_TOKEN=***" {
 		t.Fatalf("merge order/redaction: %q", got)
 	}
-	if strings.Join(in.Folders, ",") != "infra,api" || in.Fg != "k9s" || in.Key != "/w/infra" {
+	// Commands logged: the foreground program (volatile) is left out.
+	if strings.Join(in.Folders, ",") != "infra,api" || in.Fg != "" || in.Key != "/w/infra" {
 		t.Fatalf("folders/fg/key: %+v", in)
+	}
+	// Nothing logged: a pane started with a program is named from it.
+	if in = Gather(panes, nil, nil, folderFake); in.Fg != "k9s" {
+		t.Fatalf("no commands: fg %q", in.Fg)
 	}
 	if strings.Contains(in.Text(), "never") || in.Prompt != "" {
 		t.Fatal("sidebar pane leaked into input")

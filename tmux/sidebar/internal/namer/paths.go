@@ -38,6 +38,45 @@ func CmdLogFile(socket, pane string) string { return paneFile("cmdlog", socket, 
 // PromptFile holds the Claude task prompt to name a pane from.
 func PromptFile(socket, pane string) string { return paneFile("prompt", socket, pane) }
 
+// RecentPrompts is how many of a Claude pane's latest prompts its name
+// comes from: the current task, not the session's first prompt.
+const RecentPrompts = 3
+
+// promptSep separates the prompts in a prompt file's body (a prompt may
+// span lines; it never holds a record separator after redaction).
+const promptSep = "\x1e"
+
+// AddPrompt is a prompt file's body with p appended, the oldest dropped
+// past RecentPrompts.
+func AddPrompt(body, p string) string {
+	p = strings.ReplaceAll(p, promptSep, " ")
+	var keep []string
+	for _, q := range strings.Split(body, promptSep) {
+		if strings.TrimSpace(q) != "" {
+			keep = append(keep, q)
+		}
+	}
+	keep = append(keep, p)
+	if len(keep) > RecentPrompts {
+		keep = keep[len(keep)-RecentPrompts:]
+	}
+	return strings.Join(keep, promptSep)
+}
+
+// PromptText is the naming input's prompt from a prompt file's body: the
+// recent prompts, newest first (a long text is cut at its end, so the
+// newest always counts). A body from before the ring is one prompt.
+func PromptText(body string) string {
+	parts := strings.Split(body, promptSep)
+	var out []string
+	for i := len(parts) - 1; i >= 0; i-- {
+		if q := strings.TrimSpace(parts[i]); q != "" {
+			out = append(out, q)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
 // NamedFile records the Claude session already named by a model in a pane.
 func NamedFile(socket, pane string) string { return paneFile("named", socket, pane) }
 

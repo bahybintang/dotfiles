@@ -7,6 +7,19 @@ editing, and update it in the same commit when a decision changes.
 Status legend: **[done]** shipped on `master`, **[done]** being built on branch
 `shell-pane-names`, **[todo]** agreed, not started.
 
+## 0. Design rules (apply everywhere, including mockups in messages)
+
+- **Glyph and the number or text it labels are separated by one space**:
+  `● 1`, `≡ 3`, `◐ 1`, `✓ 2`, `$ 93%`, never `●1` / `≡3`. Two spaces between
+  separate items on the same line (`≡ 3  ● 1`).
+- **Window number and title: one space** (`1 dotfiles`), no reserved empty
+  glyph column on headers.
+- Gaps: small between panes (a `│` connector line), slightly bigger between
+  windows (one blank line); no double spacing on the rail.
+- Every rendered line is exactly the pane width, at every width 16..80.
+- Before showing a layout to the user (mockup or screenshot), check it
+  against these rules.
+
 ## 1. Shape and placement
 
 - One Go binary, `tmux-sidebar` (`tmux/sidebar`), installed to
@@ -75,7 +88,9 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
   collapses (format-only `MouseDown1Pane` counter). **[done]**
 - Double-click: inline rename. Right-click: menu (Rename, Close, Move up/down,
   New window here, Re-run auto-name; pane rows: Rename pane, Close pane,
-  Re-run auto-name). Drag a row: reorder windows. `+` row: new window.
+  Re-run auto-name). On a row with a hand-made (locked) name the last item
+  is "Unlock & auto-name" / "Unlock & auto-name pane" instead: the only menu
+  way back to auto-naming (clears the lock, then names like `R`). Drag a row: reorder windows. `+` row: new window.
   Middle-click: close (confirm if a non-shell process runs). **[done]**
 - Wheel scrolls the list without taking focus. **[done]**
 
@@ -85,10 +100,28 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
   stays tmux's tree chooser. `prefix+,` / `prefix+.` inline rename of the
   current window / pane (tmux prompt fallback when the sidebar is missing,
   zoomed window, or a single pane). Manual names are locked. **[done]**
+- A name is manual (locked: `@name_locked` / `@pane_name_locked`) when set
+  by inline rename (`r`, double-click, `prefix+,` / `prefix+.`) or by a
+  plain `rename-window` outside the sidebar (the window name differs from
+  `@name_applied`, the name the namer last applied; locked on the next
+  sync). No automatic or manual refresh touches a locked name: zsh trigger,
+  hook, periodic refresh, `R` and "Refresh all" make no call and no rename.
+  `R` on a locked row logs `· <id> locked, kept` and the footer hints lead
+  with `U unlock` (yellow) for 3 s. Locked names show a dim pin (Nerd Font
+  U+F435, `⌖` with `TMUX_SIDEBAR_ASCII=1`) in the mark column, expanded
+  view only. **[done]**
+- `U` on the cursor's row: unlock & auto-name (clears the lock, then names
+  like `R`; an unchanged input still makes no call, `·`, and the name stays
+  unlocked for later refreshes). Hint `U unlock`, dropped before `R
+  refresh`. Settings → Actions "Unlock all & refresh names": a second Enter
+  within 3 s (the row reads "press Enter again to confirm") clears every
+  lock in the session, then runs "Refresh all". **[done]**
 - Focused keys: `j`/`k` ↑/↓ move (scrolloff 2), `gg`/`G`, `Ctrl-d`/`Ctrl-u`
   half page, `PgUp`/`PgDn` `Ctrl-f`/`Ctrl-b` page **[done]**,
   `h` parent window, Enter/`l` go there, `/` search (↑/↓ Ctrl-n/p move among
-  matches, Esc clears), `r` rename, `x` close, `n` new window, `c` compact
+  the matches on screen, content-only matches included; the first result
+  is selected when results appear and the cursor stays on its item, not
+  its index, when the list re-ranks; Esc clears), `r` rename, `x` close, `n` new window, `c` compact
   **[done]**, `s` settings **[done]**, `R` refresh name **[done]**, `L` activity
   log **[done]**, Esc/`q`/Ctrl-c back to the previous pane. **[done core]**
 - Footer hints while focused, dropped from the right to fit, `esc` always
@@ -106,7 +139,22 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
   **[done]**
 - Windows: Claude pane's task wins; otherwise the last ~10 commands across the
   window's panes + folders. **[done]**
-- Panes: Claude panes `claude: <task>`; **shell panes get model names too**
+- **Targets**: `R`, the menu, "Refresh all" and the periodic refresh name
+  the row they are on: a pane of a multi-pane window alone (`--pane-only`),
+  a multi-pane window's header the window, and a window with one user pane
+  (its row is the pane's item) both names from one call (`--pane %N`, or
+  `--window @N --claude-pane %N` for Claude). **[done]**
+- Naming input (one builder per kind, `Gather` / `ShellPaneInput` /
+  `PaneInput`, hashed by `inputHash`, the hash stored is the hash of what
+  the model got): logged commands + folders; the foreground program only
+  when nothing was logged (`pane_current_command` flips between the shell
+  and whatever a loop runs, which made every `R` a new input and a model
+  call). Claude panes: the last 3 prompts of the session, newest first
+  (the hook keeps the ring in the pane's prompt file on every prompt; the
+  first prompt alone made reruns reproduce the old name). **[done]**
+- Panes: Claude panes `claude: <task>` (in a single-pane window too, from
+  the window's call; a window already named from the pane's very prompt
+  gives the pane its name without a call); **shell panes get model names too**
   from that pane's own commands, after the 2nd command and on repo/folder
   change, at most once a minute per pane (a folder change inside the
   minute is named by the next command after it); a single-pane window gets
@@ -114,7 +162,8 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
 - A fallback never replaces a model's name on an automatic run (trigger or
   refresh): the result is dropped and the model name kept, `@name_at`
   untouched. A fallback name is replaced by the next result. `--force`
-  takes whatever comes. **[done]**
+  (manual) takes whatever comes, but never replaces a locked name.
+  **[done]**
 - **Token discipline**: never call the model unless the naming input
   (redacted commands/prompt + folder/repo) hash differs from the one behind
   the current name; applies to every trigger. **[done]**
@@ -128,7 +177,8 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
   chain that goes on to the next only when a run made no model call (exit
   status 3), so an unchanged item never uses up the minute. **[done]**
 - Manual: `R`, menu "Re-run auto-name", settings "Refresh all names now";
-  still skips the model when unchanged and says so. **[done]**
+  still skips the model when unchanged and says so; skip locked names.
+  **[done]**
 - Command log: pure-zsh `preexec` per pane (no spawn per command), commands
   starting with a space never logged, secrets redacted (shared Go/zsh rule
   table, 100+ cases). **[done]**
@@ -136,8 +186,7 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
 ## 5b. Content search
 
 - `/` search also matches what happens INSIDE each pane. Full design:
-  `research/content-search.md` (adopted). **[done; Enter on a scrollback
-  hit opening copy-mode search: todo]**
+  `research/content-search.md` (adopted). **[done]**
 - Sources and weights: name/folder/branch 1.0; model description +
   keywords 0.8 (returned by the existing naming call as
   `{"title","desc","keywords"}`, same input-hash gate, no extra calls);
@@ -158,6 +207,16 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
   highlighted, one dim snippet line per pane marked by source (`#` desc,
   `$` command, `›` transcript, `≡` scrollback); `Tab` cycles a pane's hits,
   `Ctrl-r` refreshes.
+- Enter (or a click) on a result whose shown hit (the best, or the one
+  `Tab` picked) is a scrollback hit goes there as usual, then lands on the
+  match: `copy-mode`, `-X history-bottom`, `-X search-backward-text` with
+  the matched text (first to last matched character of that line, or the
+  longest matched run past 120 characters), single-quoted for tmux's
+  parser; `-text` because `search-backward` takes a regex, and no `#`
+  doubling because a search string is not format-expanded (both checked on
+  a private server, tmux 3.8). Every other hit just goes there. **[done]**
+- Captures run off the event loop (one at a time; a refresh tick while one
+  runs captures nothing; a newer full capture supersedes it). **[done]**
 - Jobs (registry, all on by default): `pane_describe`, `transcript_index`,
   `search_scrollback`; scrollback depth setting.
 - Privacy: only the existing redacted naming input reaches a model;
@@ -167,15 +226,51 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
   (b) description/keywords; (c) scrollback (benchmark capture latency on a
   private server before fixing the default depth).
 
+## 5c. Claude usage
+
+- A compact usage block at the bottom (above the footer separator) for
+  every Claude account managed by cswap (the user switches between 2).
+  **[done]**
+- Source: cswap, never the API directly and never tokens: only
+  `cswap list --json` (read-only; 5 s timeout, off the event loop, env
+  without `TMUX`). Per account `number`, `alias` (when set), `active`,
+  `usageStatus` (`relogin_required` = dead login), `usage.fiveHour{pct,
+  countdown}`, `usage.sevenDay{pct,countdown,aheadOfPace}`, extra-usage
+  `usage.spend{pct}`; `email` / organisation are never read. Parsed
+  defensively: a missing or mistyped key is skipped, an account without a
+  number dropped, an email-like alias hidden. Trigger: kqueue/inotify on
+  cswap's `cache/usage.json` (`~/.claude-swap-backup/cache` on macOS,
+  `$XDG_DATA_HOME/claude-swap/cache` on Linux; re-watched after each event,
+  the file is replaced), refreshed by the `cswap-auto` loop every ~10 s,
+  plus the job's fallback interval (default 5 min); at most one `cswap` run
+  per minute (a request inside it runs when the minute is up).
+- Expanded, one line per account, fitted to the width by dropping the
+  countdown, the alias, the 7d bar, the 5h bar, the spend, then 7d:
+  `● 1  5h ▰▱▱▱ 19%  7d ▱▱▱▱ 12%  $ 93%  3h34m` (green `●` active; bars of 4
+  cells, colour by level: green < 60, yellow < 85, red ≥ 85; a peach `↑`
+  after the 7d percent when ahead of pace; the dim countdown is the reset
+  of whichever window is used more), a dead login `  2  re-login` (yellow)
+  aligned with the active row. Rail: the active account's ` 5h ▰▱▱▱ 19%`
+  only. Not drawn on a pane too short to keep 6 list lines.
+- Job "Claude usage" (on, interval 1/5/15 min); hidden when cswap is missing
+  or the job is off. Activity glyph and log only on a fetch error, once per
+  distinct error until a fetch succeeds (the last data stays). **[done]**
+
 ## 6. Activity feedback and log
 
 Rule: anything the sidebar (or a process it started) does is visible while it
 happens and its outcome is shown briefly; words live in a log, not the UI.
 **[done]**
 
-- Footer: glyph only, before the clock. `⠋` working (`⠋2` for two tasks),
+- Footer: glyph only, before the clock. `⠋` working (`⠋ 2` for two tasks),
   then for 2 s: `✓` green done, `·` dim skipped/unchanged, `⌁` yellow
   fallback used, `✕` red failed (stays until the log is opened).
+- Search capture: an open or `Ctrl-r` capture spins in the footer from its
+  start and logs `search: captured N panes in X ms`; a 2 s refresh spins
+  only once it has run 150 ms. The outcome glyph (`✓`, `·` when a refresh
+  changed nothing) shows only after a capture that took over 150 ms, so the
+  cheap refreshes never flash the footer; an error is `✕` and logged (a pane
+  closed mid-capture is not an error). **[done]**
 - Row: small dim spinner in the status column while that item is being named;
   name dims. The namer sets `@naming` to the unix time it started and
   clears it in a defer; the sidebar ignores and unsets a mark older than

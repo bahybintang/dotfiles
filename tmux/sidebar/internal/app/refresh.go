@@ -81,7 +81,15 @@ func RefreshPick(s Snapshot, byPane map[string][]claude.Session, c RefreshCtx) [
 		users := s.UserPanes(w.ID)
 		if c.Windows && !w.Locked && due(w.NameAt, w.CheckedAt) {
 			if (hasClaude(users) && newPrompt(users, w.NameAt)) || (!hasClaude(users) && newCmds(users, w.NameAt) >= refreshMinCommands) {
-				consider(w.NameAt, "--window", w.ID, "--refresh")
+				switch {
+				case len(users) != 1:
+					consider(w.NameAt, "--window", w.ID, "--refresh")
+				case hasClaude(users):
+					// One pane: one call names the window and the pane.
+					consider(w.NameAt, "--window", w.ID, "--claude-pane", users[0].ID, "--refresh")
+				default:
+					consider(w.NameAt, "--pane", users[0].ID, "--refresh")
+				}
 			}
 		}
 		if len(users) < 2 {
@@ -163,61 +171,172 @@ func (s *Sidebar) refreshCmd(picks [][]string) string {
 	return b.String() + " || true"
 }
 
-// renameArgs are the `tmux-sidebar name` arguments that rename one row
-// now (R, the menu's "Re-run auto-name"), and the tmux commands to run
-// first: a locked (hand-made) name is unlocked and its input forgotten,
-// so the model replaces it. An unlocked name keeps its input: when that
-// is unchanged the namer makes no call and says so.
-func (s *Sidebar) renameArgs(win, pane string) (pre, args []string) {
-	w := s.snap.Window(win)
+// nameArgs are the `tmux-sidebar name` arguments that name one row now
+// (R, U, the menu, Refresh all). A pane row names that pane alone; a
+// window with one user pane names the pane and the window in one call
+// (SPEC §5), whichever row the cursor is on; a window header with
+// several panes names the window. --force only says this is manual: the
+// namer still skips a locked name and an unchanged input.
+func (s *Sidebar) nameArgs(win, pane string) []string {
+	single := false
+	if users := s.snap.UserPanes(win); len(users) == 1 && (pane == "" || pane == users[0].ID) {
+		pane, single = users[0].ID, true
+	}
 	if pane == "" {
-		if w != nil && w.Locked {
-			pre = []string{"set -wu -t " + win + " @name_locked", "set -wu -t " + win + " @name_input"}
-		}
-		return pre, []string{"name", "--window", win, "--force"}
+		return []string{"name", "--window", win, "--force"}
 	}
+	var args []string
 	p := s.snap.Pane(pane)
-	if p != nil && p.NameLocked {
-		pre = []string{"set -pu -t " + pane + " @pane_name_locked", "set -pu -t " + pane + " @pane_name_input"}
-	}
 	if len(s.byPane[pane]) > 0 || (p != nil && namer.IsClaudeCmd(p.Cmd)) {
-		return pre, []string{"name", "--window", win, "--claude-pane", pane, "--pane-only", "--force"}
+		args = []string{"name", "--window", win, "--claude-pane", pane}
+	} else {
+		args = []string{"name", "--pane", pane}
 	}
-	return pre, []string{"name", "--pane", pane, "--pane-only", "--force"}
+	if !single {
+		args = append(args, "--pane-only")
+	}
+	return append(args, "--force")
 }
 
-// renameNow is R and the menu's "Re-run auto-name" on a row.
-func (s *Sidebar) renameNow(win, pane string) {
-	pre, args := s.renameArgs(win, pane)
-	if len(pre) > 0 {
-		if _, err := s.tm.Run(pre...); err != nil {
-			s.act(namer.GlyphFail, "unlock "+win+pane+": "+err.Error())
-			return
+// rowLocks are the lock options a row's name is protected by: what R
+// leaves alone and U clears. A single-pane window's row is its window
+// and its pane.
+func (s *Sidebar) rowLocks(win, pane string) (locked bool, unset []string) {
+	users := s.snap.UserPanes(win)
+	if pane == "" && len(users) == 1 {
+		pane = users[0].ID
+	}
+	winLocked, paneLocked := false, false
+	if w := s.snap.Window(win); w != nil && (pane == "" || len(users) == 1) {
+		winLocked = w.Locked
+		if winLocked {
+			unset = append(unset, "set -wu -t "+win+" @name_locked")
 		}
 	}
-	s.runBackground(args...)
+	if p := s.snap.Pane(pane); p != nil {
+		paneLocked = p.NameLocked
+		if paneLocked {
+			unset = append(unset, "set -pu -t "+pane+" @pane_name_locked")
+		}
+	}
+	switch {
+	case pane == "": // a window header with several panes
+		return winLocked, unset
+	case len(users) == 1: // the window and its pane: kept only when both are
+		return winLocked && paneLocked, unset
+	}
+	return paneLocked, unset
+}
+
+// hintFor is how long the footer leads with "U unlock" after R on a
+// locked row.
+const hintFor = 3 * time.Second
+
+// renameNow is R and the menu's "Re-run auto-name" on a row: a locked
+// (hand-made) name is kept, no call, and the footer shows the key that
+// unlocks it.
+func (s *Sidebar) renameNow(win, pane string) {
+	if locked, _ := s.rowLocks(win, pane); locked {
+		id := win
+		if pane != "" {
+			id = pane
+		}
+		s.act(namer.GlyphSkip, id+" locked, kept")
+		s.hintUnlockAt = time.Now()
+		if s.actC != nil {
+			time.AfterFunc(hintFor+50*time.Millisecond, func() { signal1(s.actC) })
+		}
+		return
+	}
+	s.runBackground(s.nameArgs(win, pane)...)
+}
+
+// unlockRename is U and the menu's "Unlock & auto-name": the row's lock
+// goes, then it is named like R (an unchanged input still makes no call,
+// and the name stays, now unlocked, for later refreshes).
+func (s *Sidebar) unlockRename(win, pane string) {
+	_, unset := s.rowLocks(win, pane)
+	if len(unset) > 0 {
+		id := win
+		if pane != "" {
+			id = pane
+		}
+		if _, err := s.tm.Run(unset...); err != nil {
+			s.act(namer.GlyphFail, "unlock "+id+": "+err.Error())
+			return
+		}
+		s.logAct(namer.GlyphDone, "unlocked "+id)
+	}
+	s.hintUnlockAt = time.Time{}
+	s.runBackground(s.nameArgs(win, pane)...)
+}
+
+// unlockAll is the settings action "Unlock all & refresh names" after its
+// confirmation: every lock in the session goes, then Refresh all.
+func (s *Sidebar) unlockAll() {
+	var unset []string
+	for _, w := range s.snap.Windows {
+		if w.Locked {
+			unset = append(unset, "set -wu -t "+w.ID+" @name_locked")
+		}
+	}
+	for _, p := range s.snap.Panes {
+		if p.Role == "" && p.NameLocked {
+			unset = append(unset, "set -pu -t "+p.ID+" @pane_name_locked")
+		}
+	}
+	if len(unset) > 0 {
+		if _, err := s.tm.Run(unset...); err != nil {
+			s.act(namer.GlyphFail, "unlock all: "+err.Error())
+			return
+		}
+		for i := range s.snap.Windows {
+			s.snap.Windows[i].Locked = false
+		}
+		for i := range s.snap.Panes {
+			s.snap.Panes[i].NameLocked = false
+		}
+	}
+	s.logAct(namer.GlyphDone, "unlocked "+strconv.Itoa(len(unset))+" names")
+	s.refreshAll()
+}
+
+// lockHandRenamed locks a window whose name was set by hand outside the
+// sidebar (plain rename-window): it differs from @name_applied, the name
+// the namer last gave it. Refreshes then keep it like an inline rename.
+func (s *Sidebar) lockHandRenamed() {
+	var cmds []string
+	for i, w := range s.snap.Windows {
+		if !w.Locked && w.Applied != "" && w.Name != w.Applied && !w.Naming {
+			cmds = append(cmds, "set -w -t "+w.ID+" @name_locked 1")
+			s.snap.Windows[i].Locked = true
+		}
+	}
+	if len(cmds) > 0 {
+		if _, err := s.tm.Run(cmds...); err != nil {
+			logf("lock renamed: %v", err)
+		}
+	}
 }
 
 // refreshAll is the settings action "Refresh all names now": every
-// unlocked window and pane, one after another in one background job; the
+// unlocked window and pane (locked ones are kept), one after another in one background job; the
 // namer skips those whose input is unchanged without a model call.
 func (s *Sidebar) refreshAll() {
 	var calls []string
 	n := 0
 	for _, w := range s.snap.Windows {
-		if !w.Locked {
-			_, args := s.renameArgs(w.ID, "")
-			calls = append(calls, s.selfCmd(args...))
+		users := s.snap.UserPanes(w.ID)
+		if locked, _ := s.rowLocks(w.ID, ""); !locked {
+			calls = append(calls, s.selfCmd(s.nameArgs(w.ID, "")...))
 			n++
 		}
-		users := s.snap.UserPanes(w.ID)
 		if len(users) < 2 {
-			continue
+			continue // the window's call named its only pane too
 		}
 		for _, p := range users {
 			if !p.NameLocked {
-				_, args := s.renameArgs(w.ID, p.ID)
-				calls = append(calls, s.selfCmd(args...))
+				calls = append(calls, s.selfCmd(s.nameArgs(w.ID, p.ID)...))
 				n++
 			}
 		}

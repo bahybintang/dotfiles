@@ -81,6 +81,23 @@ func (v View) pick(id string, h *search.Hit) {
 	}
 }
 
+// SearchHit is what the open search shows for a row's window (pane -1)
+// or one of its panes: its best hit, or the one Tab picked; nil when the
+// item does not match or no query is typed.
+func (v View) SearchHit(row, pane int) *search.Hit {
+	if v.query() == "" || row < 0 || row >= len(v.Rows) {
+		return nil
+	}
+	f := v.filter()
+	if pane < 0 {
+		return f.winHit[row]
+	}
+	if pane >= len(f.paneHit[row]) {
+		return nil
+	}
+	return f.paneHit[row][pane]
+}
+
 func merge(ps ...*search.Pane) search.Pane {
 	var m search.Pane
 	for _, p := range ps {

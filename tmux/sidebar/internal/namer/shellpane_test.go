@@ -40,7 +40,7 @@ func TestShellPaneInput(t *testing.T) {
 		t.Errorf("%%1: %+v", in)
 	}
 	in = ShellPaneInput(panes, "%2", logs, testFolder)
-	if len(in.Commands) != MaxCommands || in.Commands[0] != "make step6" || in.Fg != "kubectl" || in.Key != "/h/infra" {
+	if len(in.Commands) != MaxCommands || in.Commands[0] != "make step6" || in.Fg != "" || in.Key != "/h/infra" {
 		t.Errorf("%%2: %+v", in)
 	}
 	if strings.Contains(in.Text(), "abcdef") || strings.Contains(in.Text(), "git status") {

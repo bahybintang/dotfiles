@@ -51,6 +51,7 @@ const (
 	PaneDescribe   = "pane_describe"
 	TranscriptIdx  = "transcript_index"
 	SearchScroll   = "search_scrollback"
+	ClaudeUsage    = "claude_usage"
 )
 
 var m = time.Minute
@@ -72,6 +73,9 @@ var All = []Def{
 	{ID: PaneDescribe, Label: "Describe panes for search", Kind: Triggered, On: true},
 	{ID: TranscriptIdx, Label: "Search Claude transcripts", Kind: Event, On: true},
 	{ID: SearchScroll, Label: "Search pane scrollback", Kind: Event, On: true},
+	// Claude usage (SPEC §5c): cswap's cache file changing triggers a
+	// fetch; the interval is the fallback. At most one cswap run a minute.
+	{ID: ClaudeUsage, Label: "Claude usage", Kind: Periodic, On: true, Every: 5 * m, Intervals: []time.Duration{m, 5 * m, 15 * m}},
 }
 
 // Get returns a job's declaration.

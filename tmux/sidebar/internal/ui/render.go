@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/search"
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/usage"
 )
 
 // Sidebar widths in terminal cells: the collapsed rail (and its tiled
@@ -47,6 +48,7 @@ type PaneRow struct {
 	Started  int64  // when the running turn started (unix seconds); 0 none
 	Fallback bool   // Name came from a fallback namer: dim ⌁ after it
 	Naming   bool   // a namer is naming it now (@naming): dim spinner, dim name
+	Locked   bool   // the user named it: dim pin after the name, refreshes keep it
 }
 
 // Row is one window.
@@ -57,6 +59,7 @@ type Row struct {
 	Active   bool
 	Fallback bool      // name came from a fallback namer: dim ⌁
 	Naming   bool      // a namer is naming it now (@naming)
+	Locked   bool      // the user named it (@name_locked): dim pin
 	Status   Status    // the highest of its panes'
 	Badge    string    // "attention" | "done" | "": for the flash and the footer
 	Panes    []PaneRow // every user pane; a single one is the window's own item
@@ -122,7 +125,12 @@ type View struct {
 	HoverSettings bool // the ⚙ button
 	// The footer's activity glyph: ActRun tasks running (a spinner, with
 	// the count when more than one), else ActGlyph, an outcome (✓ · ⌁ ✕).
-	ActRun   int
+	ActRun int
+	// HintUnlock: R was pressed on a locked row just now: the footer
+	// hints lead with "U unlock", emphasised.
+	HintUnlock bool
+	// Usage: Claude accounts from cswap (SPEC §5c); nil hides the block.
+	Usage    []usage.Account
 	ActGlyph string
 	// Log is the open activity log view, nil when closed: it replaces the
 	// list.
@@ -412,7 +420,7 @@ func (v View) block(i int, f filtered) []piece {
 // last list lines say how many windows are out of view.
 func Layout(v View) Geometry {
 	g := Geometry{Width: v.Width, Height: v.Height, SummaryY: -1, SearchY: -1, PlusY: -1, ButtonX: -1, CompactX: -1, SettingsX: -1, UpY: -1, DownY: -1, PlusLine: -1}
-	g.FooterY = max(0, v.Height-footerLines)
+	g.FooterY = max(0, v.Height-footerLines-len(v.usageLines()))
 	g.ActY = -1
 	if from, to := v.ActivityX(); from >= 0 && v.Height >= footerLines {
 		g.ActY, g.ActFrom, g.ActTo = v.Height-1, from, to
@@ -1131,8 +1139,11 @@ func (v View) header(i, w int, ctx bool) []seg {
 		return append(segs, editSegs(v.Edit, w-lead-rightPad)...)
 	}
 	mark := ""
-	if r.Fallback {
+	switch {
+	case r.Fallback:
 		mark = "⌁"
+	case r.Locked:
+		mark = PinMark
 	}
 	if r.Naming {
 		// Being named: a dim spinner where ⌁ goes, the name dim.
@@ -1236,8 +1247,11 @@ func (v View) item(pc piece, w int) []seg {
 		}
 	}
 	mark := ""
-	if r.multi() && p.Fallback {
+	switch {
+	case r.multi() && p.Fallback:
 		mark = "⌁"
+	case r.multi() && p.Locked:
+		mark = PinMark
 	}
 	if p.Naming {
 		// Being named: a dim spinner in the status column, or after the
@@ -1327,6 +1341,10 @@ func (v View) footer(out []string, w int, bg string, wrap func(string) string) {
 	if h >= 2 {
 		out[h-2] = wrap(line(w, bg, seg{" " + repeat("─", w-2) + " ", style{fg: Surface0}}))
 	}
+	ul := v.usageLines()
+	for i, l := range ul {
+		out[h-2-len(ul)+i] = wrap(line(w, bg, l...))
+	}
 	if v.Cursor != nil || v.Search != nil || v.Edit != nil || v.Settings != nil || v.Log != nil {
 		// The activity glyph keeps its place at the right end.
 		if a, ok := v.actSeg(); ok && w > Width(a.text)+4 {
@@ -1346,7 +1364,7 @@ func (v View) footer(out []string, w int, bg string, wrap func(string) string) {
 func (v View) actSeg() (seg, bool) {
 	switch {
 	case v.ActRun > 1:
-		return seg{Spinner(v.Spin) + strconv.Itoa(v.ActRun), style{fg: Peach}}, true
+		return seg{Spinner(v.Spin) + " " + strconv.Itoa(v.ActRun), style{fg: Peach}}, true // SPEC §0
 	case v.ActRun == 1:
 		return seg{Spinner(v.Spin), style{fg: Peach}}, true
 	case v.ActGlyph != "":
@@ -1393,7 +1411,7 @@ func (v View) ActivityX() (from, to int) {
 func (v View) keyHints(w int) []seg {
 	type hint struct{ key, label string }
 	// "/" goes first when room runs out: the search row at the top already shows it.
-	hints := []hint{{"j/k", "move"}, {"⏎", "go"}, {"r", "rename"}, {"x", "close"}, {"c", "compact"}, {"s", "settings"}, {"R", "refresh"}, {"L", "log"}, {"/", "search"}, {"esc", "back"}}
+	hints := []hint{{"j/k", "move"}, {"⏎", "go"}, {"r", "rename"}, {"x", "close"}, {"c", "compact"}, {"s", "settings"}, {"R", "refresh"}, {"U", "unlock"}, {"L", "log"}, {"/", "search"}, {"esc", "back"}}
 	switch {
 	case v.Settings != nil:
 		hints = []hint{{"j/k", "move"}, {"⏎", "change"}, {"h/l", "cycle"}, {"esc", "close"}}
@@ -1414,6 +1432,10 @@ func (v View) keyHints(w int) []seg {
 		}
 		return n + 1
 	}
+	if v.HintUnlock && v.Settings == nil && v.Log == nil && v.Edit == nil && v.Search == nil {
+		// R on a locked row: the way to unlock comes first, so it shows.
+		hints = []hint{{"U", "unlock"}, {"R", "refresh"}, {"esc", "back"}}
+	}
 	for len(hints) > 1 && width(hints) > w {
 		// Keep "esc" last: it is the way out.
 		hints = append(hints[:len(hints)-2], hints[len(hints)-1])
@@ -1423,7 +1445,11 @@ func (v View) keyHints(w int) []seg {
 		if i > 0 {
 			segs = append(segs, seg{"  ", style{}})
 		}
-		segs = append(segs, seg{h.key, style{fg: Subtext1, bold: true}}, seg{" " + h.label, style{fg: Overlay1}})
+		key, label := style{fg: Subtext1, bold: true}, style{fg: Overlay1}
+		if v.HintUnlock && h.key == "U" {
+			key, label = style{fg: Yellow, bold: true}, style{fg: Yellow}
+		}
+		segs = append(segs, seg{h.key, key}, seg{" " + h.label, label})
 	}
 	return segs
 }

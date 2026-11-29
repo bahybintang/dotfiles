@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -84,9 +85,17 @@ func (s *Sidebar) loadSearch(full bool) {
 		// is captured (the visible screen only for full-screen apps).
 		depth := min(s.cfg.SearchDepth, settings.MaxSearchDepth)
 		if !claudePane && s.cfg.JobOn(jobs.SearchScroll) && depth > 0 {
-			if old, ok := prev[id]; ok && s.capStamp[id] == f[5] {
-				p.Scrollback = old.Scrollback // unchanged since its capture
+			old, ok := prev[id]
+			if ok {
+				// Unchanged since its capture, or shown until the new one
+				// arrives.
+				p.Scrollback = old.Scrollback
+			}
+			if ok && s.capStamp[id] == f[5] {
 				continue
+			}
+			if s.capRun != nil && !full {
+				continue // a capture is under way: the next tick sees it
 			}
 			capture = append(capture, fmt.Sprintf("capture-pane -p -J -S -%d -t %s", depth, id))
 			captured = append(captured, id)
@@ -109,23 +118,7 @@ func (s *Sidebar) loadSearch(full bool) {
 		}
 	}
 	if len(capture) > 0 {
-		start := time.Now()
-		for i := 0; i < len(capture); i += captureBatch {
-			j := min(i+captureBatch, len(capture))
-			blocks, err := s.tm.Run(capture[i:j]...)
-			if err != nil {
-				logf("search capture: %v", err)
-				for _, id := range captured[i:j] {
-					delete(s.capStamp, id) // try again next time
-				}
-			}
-			for k, b := range blocks {
-				if i+k < j {
-					d.Panes[captured[i+k]].Scrollback = search.Scrollback(strings.Join(b, "\n"))
-				}
-			}
-		}
-		s.lastCapture = time.Since(start)
+		s.startCapture(full, captured, capture)
 	}
 	search.CapTotal(d.Panes)
 	d.Ver++
@@ -180,10 +173,131 @@ func (s *Sidebar) onSearchTick() {
 }
 
 // closeSearch frees the captured content; the transcript index stays.
+// A capture under way is dropped when it arrives.
 func (s *Sidebar) closeSearch() {
-	s.search, s.sdata, s.capStamp = nil, nil, nil
+	s.search, s.sdata, s.capStamp, s.curTop = nil, nil, nil, false
+	if s.capRun != nil {
+		s.capRun = nil
+		s.updateSpin()
+	}
 	if s.searchT != nil {
 		s.searchT.Stop()
 		s.searchT = nil
 	}
+}
+
+// slowCapture is how long a capture runs before the footer shows it:
+// an open or Ctrl-r capture spins from its start, a 2 s refresh only
+// past this, and an outcome glyph follows only a capture that took
+// longer (most refreshes take a few milliseconds and leave the footer
+// alone).
+const slowCapture = 150 * time.Millisecond
+
+// capJob is a scrollback capture under way, off the event loop.
+type capJob struct {
+	full  bool // search opened, Ctrl-r: logged in the activity log
+	start time.Time
+	ids   []string // pane per command
+	cmds  []string
+}
+
+// capResult is what a capture brought back.
+type capResult struct {
+	job    *capJob
+	lines  map[string][]string // pane: its scrollback lines
+	failed []string            // panes to capture again next time
+	n      int                 // panes captured
+	err    error               // the first error that was not a pane gone meanwhile
+	took   time.Duration
+}
+
+// startCapture captures panes' scrollback, at most captureBatch per
+// control command, off the event loop; onCapture takes the result.
+// Without the channel (tests) it captures in place.
+func (s *Sidebar) startCapture(full bool, ids, cmds []string) {
+	j := &capJob{full: full, start: time.Now(), ids: ids, cmds: cmds}
+	s.capRun = j
+	s.updateSpin()
+	if s.captureC == nil {
+		s.onCapture(runCapture(s.tm, j))
+		return
+	}
+	go func(tm runner, c chan<- *capResult) { c <- runCapture(tm, j) }(s.tm, s.captureC)
+}
+
+func runCapture(tm runner, j *capJob) *capResult {
+	r := &capResult{job: j, lines: map[string][]string{}}
+	for i := 0; i < len(j.cmds); i += captureBatch {
+		k := min(i+captureBatch, len(j.cmds))
+		blocks, err := tm.Run(j.cmds[i:k]...)
+		if err != nil {
+			// tmux stops the line at the failing command: its block is
+			// the error, the panes after it were not captured.
+			if len(blocks) > 0 {
+				blocks = blocks[:len(blocks)-1]
+			}
+			r.failed = append(r.failed, j.ids[i+len(blocks):k]...)
+			if r.err == nil && !strings.Contains(err.Error(), "can't find pane") {
+				r.err = err
+			}
+		}
+		for n, b := range blocks {
+			if i+n < k {
+				r.lines[j.ids[i+n]] = search.Scrollback(strings.Join(b, "\n"))
+				r.n++
+			}
+		}
+	}
+	r.took = time.Since(j.start)
+	return r
+}
+
+// onCapture puts a capture's lines into the open search and reports it
+// (SPEC §6): an error always (footer and log); a capture that took
+// longer than slowCapture shows ✓ (· when a refresh changed nothing);
+// an open or Ctrl-r capture gets a log line. A capture superseded (a
+// newer full one) or outlived by its search is dropped.
+func (s *Sidebar) onCapture(r *capResult) {
+	if r.job != s.capRun {
+		return
+	}
+	s.capRun = nil
+	s.updateSpin()
+	d := s.sdata
+	if d == nil {
+		return
+	}
+	changed := false
+	for id, lines := range r.lines {
+		if p := d.Panes[id]; p != nil {
+			changed = changed || !slices.Equal(p.Scrollback, lines)
+			p.Scrollback = lines
+		}
+	}
+	for _, id := range r.failed {
+		delete(s.capStamp, id) // try again next time
+	}
+	search.CapTotal(d.Panes)
+	d.Ver++
+	if r.err != nil {
+		logf("search capture: %v", r.err)
+		s.act(namer.GlyphFail, "search capture failed: "+r.err.Error())
+		return
+	}
+	glyph := namer.GlyphDone
+	if !r.job.full && !changed {
+		glyph = namer.GlyphSkip
+	}
+	if r.job.full {
+		s.logAct(glyph, fmt.Sprintf("search: captured %d panes in %d ms", r.n, r.took.Milliseconds()))
+	}
+	if r.took > slowCapture {
+		s.outcome(glyph)
+	}
+}
+
+// capturing reports whether the footer shows a capture as running.
+func (s *Sidebar) capturing(now time.Time) bool {
+	j := s.capRun
+	return j != nil && (j.full || now.Sub(j.start) > slowCapture)
 }

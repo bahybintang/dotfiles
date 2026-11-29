@@ -11,9 +11,9 @@ import (
 
 func snapshotLines() (w, p, c []string) {
 	return []string{
-			"@1\t1\t1\t0\t100\t30\t0\t\t\t1\tdotfiles\t\t\t\t.",
-			"@2\t2\t0\t1\t100\t30\t0\tdone\t1\t\tname with tabs\t\t\t\t.",
-			"@3\t3\t0\t0\t100\t30\t0\t\t\t\tlogs\t\t\t\t.",
+			"@1\t1\t1\t0\t100\t30\t0\t\t\t1\tdotfiles\t\t\t\t\t.",
+			"@2\t2\t0\t1\t100\t30\t0\tdone\t1\t\tname with tabs\t\t\t\t\t.",
+			"@3\t3\t0\t0\t100\t30\t0\t\t\t\tlogs\t\t\t\t\t.",
 		},
 		[]string{
 			"@1\t%1\t0\tspacer\t0\t0\t0\t3\t30\t0\t0\tzsh\t/" + noState + "\t.",

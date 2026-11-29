@@ -57,7 +57,7 @@ func TestActivityFooterAndLog(t *testing.T) {
 	}
 	s.rows[1].Naming, s.rows[2].Panes[0].Naming = true, true
 	v = s.view()
-	if v.ActRun != 2 || !strings.Contains(ui.StripANSI(ui.Render(v)[v.Height-1]), ui.Spinner(v.Spin)+"2") {
+	if v.ActRun != 2 || !strings.Contains(ui.StripANSI(ui.Render(v)[v.Height-1]), ui.Spinner(v.Spin)+" 2") {
 		t.Errorf("running %d footer %q", v.ActRun, ui.StripANSI(ui.Render(v)[v.Height-1]))
 	}
 	s.rows[1].Naming, s.rows[2].Panes[0].Naming = false, false
@@ -105,9 +105,9 @@ func TestActivityFooterAndLog(t *testing.T) {
 	}
 }
 
-// R renames the cursor's row now: a locked name is unlocked and its input
-// forgotten first; an unlocked one keeps its input (the namer then skips
-// an unchanged one without a model call).
+// R names the cursor's row now; a locked (hand-made) name is kept: no
+// unlock, no call, "· locked, kept", and the hints lead with U. U
+// unlocks, then names.
 func TestRenameNow(t *testing.T) {
 	s := testSidebar(ui.ExpandedWidth)
 	defer stop(s)
@@ -119,15 +119,28 @@ func TestRenameNow(t *testing.T) {
 	}
 	cmds(s).reset()
 	s.snap.Panes[3].NameLocked = true
+	off := namer.ActivitySize()
 	s.onKey(ui.Key{Rune: 'R'})
+	if c = strings.Join(cmds(s).cmds, "\n"); strings.Contains(c, "name") || strings.Contains(c, "@pane_name_locked") {
+		t.Errorf("R on a locked pane ran:\n%s", c)
+	}
+	if l := namer.ReadActivity(off); len(l) != 1 || !strings.Contains(l[0], "· %3 locked, kept") {
+		t.Errorf("log %q", l)
+	}
+	if v := s.view(); !v.HintUnlock || !strings.Contains(ui.StripANSI(ui.Render(v)[v.Height-1]), "U unlock") {
+		t.Error("no U hint after R on a locked row")
+	}
+	cmds(s).reset()
+	s.onKey(ui.Key{Rune: 'U'})
 	c = strings.Join(cmds(s).cmds, "\n")
-	if !strings.Contains(c, "set -pu -t %3 @pane_name_locked") || !strings.Contains(c, "set -pu -t %3 @pane_name_input") {
-		t.Errorf("R on a locked pane:\n%s", c)
+	if !strings.Contains(c, "set -pu -t %3 @pane_name_locked") || strings.Contains(c, "@pane_name_input") ||
+		!hasArgs(c, "@pane_name_locked", "name", "--pane", "%3", "--pane-only", "--force") {
+		t.Errorf("U on a locked pane:\n%s", c)
 	}
 	cmds(s).reset()
 	s.menuAction("rerun", "@1")
-	if c := strings.Join(cmds(s).cmds, "\n"); !hasArgs(c, "name", "--window", "@1", "--force") {
-		t.Errorf("menu rerun window:\n%s", c)
+	if c := strings.Join(cmds(s).cmds, "\n"); !hasArgs(c, "name", "--window", "@1", "--claude-pane", "%1", "--force") || strings.Contains(c, "--pane-only") {
+		t.Errorf("menu rerun on a one-pane Claude window:\n%s", c)
 	}
 }
 

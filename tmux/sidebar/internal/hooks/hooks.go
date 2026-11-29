@@ -86,6 +86,13 @@ func ShouldName(prompt, sessionID, named string, have bool) (name, reset bool) {
 
 const maxPrompt = 4000
 
+// keepPrompt reports whether a prompt is the user's task: not a slash
+// command, not text injected by a tool.
+func keepPrompt(prompt string) bool {
+	p := strings.TrimSpace(prompt)
+	return p != "" && !strings.HasPrefix(p, "/") && !injected(prompt)
+}
+
 // Main is `tmux-sidebar hook [event]`. It always exits 0 and prints
 // nothing (UserPromptSubmit stdout would be added to Claude's context).
 func Main(args []string) int {
@@ -164,11 +171,21 @@ func Main(args []string) int {
 			os.Remove(namedPath)
 		}
 		p := []rune(namer.Redact(strings.TrimSpace(in.Prompt)))
-		if name && len(p) > 0 && st.PanePid > 0 && !injected(in.Prompt) {
-			if len(p) > maxPrompt {
-				p = p[:maxPrompt]
+		if len(p) > maxPrompt {
+			p = p[:maxPrompt]
+		}
+		if keepPrompt(in.Prompt) && len(p) > 0 && st.PanePid > 0 {
+			// Every prompt goes into the pane's ring of recent prompts (a
+			// new session starts it over): the name follows the current
+			// task, and a refresh or R sees a new prompt as new input.
+			path := namer.PromptFile(socket, pane)
+			body := ""
+			if old, _, ok := namer.ReadRecord(path, st.PanePid); ok && old.Session == in.SessionID {
+				body = old.Body
 			}
-			namer.WriteFile(namer.PromptFile(socket, pane), namer.Record{Pid: st.PanePid, Session: in.SessionID, Body: string(p)}.Encode())
+			namer.WriteFile(path, namer.Record{Pid: st.PanePid, Session: in.SessionID, Body: namer.AddPrompt(body, string(p))}.Encode())
+		}
+		if name && len(p) > 0 && st.PanePid > 0 && !injected(in.Prompt) {
 			if in.SessionID == "" {
 				// No id to tell sessions apart: one attempt per pane process.
 				namer.WriteFile(namedPath, namer.Record{Pid: st.PanePid}.Encode())

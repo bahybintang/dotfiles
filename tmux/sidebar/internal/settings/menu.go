@@ -23,6 +23,7 @@ func (r Row) Header() bool { return r.Key == "" }
 // Actions run something instead of changing a value.
 const (
 	ActionRefreshAll = "action:refresh_all"
+	ActionUnlockAll  = "action:unlock_all" // asks for a second Enter first
 	ActionLog        = "action:log"
 )
 
@@ -58,6 +59,7 @@ func Rows() []Row {
 	return append(rows,
 		Row{"", "Actions"},
 		Row{ActionRefreshAll, "Refresh all names now"},
+		Row{ActionUnlockAll, "Unlock all & refresh names"},
 		Row{ActionLog, "Show activity log"},
 	)
 }

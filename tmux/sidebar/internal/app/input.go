@@ -121,6 +121,10 @@ func (s *Sidebar) onInput(in ui.Input) bool {
 				return true
 			}
 			s.lastClick = click{row: id, at: time.Now()}
+			if s.scrollbackFind(hit) != nil {
+				s.jump() // the cursor is on it: Enter's scrollback landing
+				return true
+			}
 			s.selectHit(hit, false)
 		case p.hit.Kind == ui.HitPlus && hit.Kind == ui.HitPlus:
 			s.exitKbd(false)
@@ -284,7 +288,9 @@ func (s *Sidebar) selectHit(h ui.Hit, leave bool) {
 	s.selectTarget(win, pane, leave)
 }
 
-func (s *Sidebar) selectTarget(win, pane string, leave bool) {
+// selectTarget selects a window (and pane); then runs in the same control
+// command after the selection.
+func (s *Sidebar) selectTarget(win, pane string, leave bool, then ...string) {
 	if pane == "" {
 		pane = s.focusTarget(win)
 	}
@@ -307,8 +313,11 @@ func (s *Sidebar) selectTarget(win, pane string, leave bool) {
 	if s.kbd && !leave && here {
 		cmds = append(cmds, "select-pane -t "+s.self)
 	}
+	cmds = append(cmds, then...)
 	s.ownSelect = time.Now()
-	s.tm.Run(cmds...)
+	if _, err := s.tm.Run(cmds...); err != nil && len(then) > 0 {
+		logf("jump to scrollback hit: %v", err)
+	}
 }
 
 func (s *Sidebar) activePath(win string) string {
@@ -489,15 +498,23 @@ func (s *Sidebar) menu(h ui.Hit, x, y int) {
 	if h.IsPane() {
 		p := r.Panes[h.Pane]
 		autoname := act("rerun", p.ID)
+		autoLabel := "Re-run auto-name"
+		if locked, _ := s.rowLocks(r.ID, p.ID); locked {
+			autoname, autoLabel = act("unlock", p.ID), "Unlock & auto-name pane"
+		}
 		title = tmux.EscapeFormat(fmt.Sprintf(" %d · %s ", r.Index, p.Name))
 		items = []string{
 			"Rename pane", "r", act("prename", p.ID),
 			"Close pane", "x", act("pclose", p.ID),
 			"", "", "",
-			"Re-run auto-name", "a", autoname,
+			autoLabel, "a", autoname,
 		}
 	} else {
 		autoname := act("rerun", r.ID)
+		autoLabel := "Re-run auto-name"
+		if locked, _ := s.rowLocks(r.ID, ""); locked {
+			autoname, autoLabel = act("unlock", r.ID), "Unlock & auto-name"
+		}
 		title = tmux.EscapeFormat(fmt.Sprintf(" %d %s ", r.Index, r.Name))
 		items = []string{
 			"Rename", "r", act("rename", r.ID),
@@ -507,7 +524,7 @@ func (s *Sidebar) menu(h ui.Hit, x, y int) {
 			"Move down", "d", act("down", r.ID),
 			"", "", "",
 			"New window here", "n", act("new", r.ID),
-			"Re-run auto-name", "a", autoname,
+			autoLabel, "a", autoname,
 		}
 	}
 	// Not opened from a mouse binding, so -M to take clicks, and -O so the
@@ -571,11 +588,15 @@ func (s *Sidebar) menuAction(action, target string) {
 	case "rename-pane":
 		s.renamePaneKey(target)
 		return
-	case "rerun": // the menu's "Re-run auto-name", on a pane or a window
+	case "rerun", "unlock": // the menu's "Re-run auto-name" / "Unlock & auto-name"
+		run := s.renameNow
+		if action == "unlock" {
+			run = s.unlockRename
+		}
 		if p := s.snap.Pane(target); p != nil && p.Role == "" {
-			s.renameNow(p.Window, target)
+			run(p.Window, target)
 		} else if s.snap.Window(target) != nil {
-			s.renameNow(target, "")
+			run(target, "")
 		}
 		return
 	case "prename", "pclose", "pkill":
@@ -898,14 +919,18 @@ func (s *Sidebar) navKey(k ui.Key) bool {
 		s.openSettings()
 	case r == 'L':
 		s.openLog()
-	case r == 'R':
+	case r == 'R' || r == 'U':
 		if h, ok := s.cursorHit(); ok {
 			win := s.rows[h.Row].ID
 			pane := ""
 			if h.IsPane() {
 				pane = s.hitID(h)
 			}
-			s.renameNow(win, pane)
+			if r == 'U' {
+				s.unlockRename(win, pane)
+			} else {
+				s.renameNow(win, pane)
+			}
 		}
 	case k.Name == "enter" || r == 'l':
 		s.jump()
@@ -1053,8 +1078,12 @@ func (s *Sidebar) moveCursor(d int) {
 func (s *Sidebar) cursorEnd(bottom bool) {
 	nav := ui.Nav(s.view())
 	if len(nav) == 0 {
+		// A search with no result yet: the first one to appear (a
+		// capture or transcript arriving) gets the cursor.
+		s.curTop = s.search != nil
 		return
 	}
+	s.curTop = false
 	if bottom {
 		s.setCursor(nav[len(nav)-1])
 	} else {
@@ -1064,6 +1093,8 @@ func (s *Sidebar) cursorEnd(bottom bool) {
 }
 
 // jump goes to the cursor's window (and pane) and gives that pane focus.
+// On a search's scrollback hit the pane then lands on the matched text in
+// copy mode (SPEC §5b).
 func (s *Sidebar) jump() {
 	h, ok := s.cursorHit()
 	if !ok {
@@ -1073,6 +1104,82 @@ func (s *Sidebar) jump() {
 	if h.IsPane() {
 		pane = s.rows[h.Row].Panes[h.Pane].ID
 	}
+	find := s.scrollbackFind(h)
 	s.exitKbd(false)
-	s.selectTarget(win, pane, true)
+	s.selectTarget(win, pane, true, find...)
+}
+
+// scrollbackFind is, for a row hit whose search hit (the best, or the
+// one Tab picked) comes from the pane's scrollback, the commands that put
+// that pane in copy mode from its bottom and search back for the matched
+// text: plain text (search-backward-text; search-backward takes a
+// regular expression), single-quoted for the parser; a search string is
+// not format-expanded, so '#' stays as it is. nil for any other hit.
+func (s *Sidebar) scrollbackFind(h ui.Hit) []string {
+	if s.search == nil || h.Kind != ui.HitRow || h.Row < 0 || h.Row >= len(s.rows) {
+		return nil
+	}
+	r := s.rows[h.Row]
+	pane := ""
+	switch {
+	case h.IsPane() && h.Pane < len(r.Panes):
+		pane = r.Panes[h.Pane].ID
+	case !h.IsPane() && len(r.Panes) == 1:
+		pane = r.Panes[0].ID // a one-pane window's hit is its pane's
+	default:
+		return nil
+	}
+	hit := s.view().SearchHit(h.Row, h.Pane)
+	if hit == nil || hit.Glyph != search.GlyphScrollback {
+		return nil
+	}
+	text := matchedText(hit.Snippet, hit.SnipPos)
+	if text == "" {
+		return nil
+	}
+	t := " -t " + pane
+	return []string{
+		"copy-mode" + t,
+		"send-keys" + t + " -X history-bottom",
+		"send-keys" + t + " -X search-backward-text " + tmux.Quote(text),
+	}
+}
+
+// matchMax caps the text searched for: past it, only the longest run of
+// matched characters.
+const matchMax = 120
+
+// matchedText is the part of line the query matched: from its first
+// matched character to its last, verbatim, so the search lands on that
+// line; when that is long, the longest run of consecutive matches.
+func matchedText(line string, pos []int) string {
+	r := []rune(line)
+	lo, hi := len(r), -1
+	on := map[int]bool{}
+	for _, p := range pos {
+		if p < 0 || p >= len(r) {
+			continue
+		}
+		lo, hi = min(lo, p), max(hi, p)
+		on[p] = true
+	}
+	if hi < 0 {
+		return ""
+	}
+	if hi-lo < matchMax {
+		return string(r[lo : hi+1])
+	}
+	best, bestAt := 0, 0
+	for i := lo; i <= hi; i++ {
+		if on[i] && !on[i-1] {
+			n := 0
+			for on[i+n] {
+				n++
+			}
+			if n > best {
+				best, bestAt = n, i
+			}
+		}
+	}
+	return string(r[bestAt : bestAt+min(best, matchMax)])
 }

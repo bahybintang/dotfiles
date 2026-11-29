@@ -135,9 +135,7 @@ func Gather(panes []PaneInfo, logs map[string][]LogEntry, prompts map[string]Pro
 				in.Commands = append(in.Commands, c)
 			}
 		}
-		if !IsShellCmd(ref.Cmd) && !IsClaudeCmd(ref.Cmd) {
-			in.Fg = ref.Cmd
-		}
+		in.Fg = steadyFg(in.Commands, ref.Cmd)
 	}
 	_, in.Key = folder(ref.Path)
 	return in
@@ -190,9 +188,7 @@ func ShellPaneInput(panes []PaneInfo, pane string, logs map[string][]LogEntry, f
 		if len(in.Commands) == 0 {
 			return Input{}
 		}
-		if !IsShellCmd(p.Cmd) {
-			in.Fg = p.Cmd
-		}
+		in.Fg = steadyFg(in.Commands, p.Cmd)
 		l, key := folder(p.Path)
 		if l != "" {
 			in.Folders = []string{l}
@@ -201,6 +197,19 @@ func ShellPaneInput(panes []PaneInfo, pane string, logs map[string][]LogEntry, f
 		return in
 	}
 	return Input{}
+}
+
+// steadyFg is the foreground command worth naming from: only when no
+// command was logged (a pane started with a program). With commands
+// logged, the program running is the last of them or its child, and
+// pane_current_command flips between the shell and whatever a loop or
+// script runs right now: in the input, that changed its hash between two
+// runs with nothing new, and each run called the model again.
+func steadyFg(cmds []string, cmd string) string {
+	if len(cmds) > 0 || IsShellCmd(cmd) || IsClaudeCmd(cmd) {
+		return ""
+	}
+	return cmd
 }
 
 func without(xs []string, x string) []string {
