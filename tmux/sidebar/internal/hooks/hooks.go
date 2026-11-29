@@ -1,0 +1,212 @@
+// Package hooks is the Claude Code hook entrypoint, `tmux-sidebar hook
+// <event>`, for UserPromptSubmit, Stop, Notification, SessionStart and
+// PostToolUse. It must never slow Claude down: two tmux calls at most, and
+// naming runs in a detached process.
+package hooks
+
+import (
+	"encoding/json"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/claude"
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/ipc"
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/namer"
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/notify"
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/tmux"
+)
+
+// Input is the part of Claude Code's hook JSON (stdin) we use.
+type Input struct {
+	SessionID        string `json:"session_id"`
+	TranscriptPath   string `json:"transcript_path"`
+	Cwd              string `json:"cwd"`
+	HookEventName    string `json:"hook_event_name"`
+	Prompt           string `json:"prompt"`            // UserPromptSubmit
+	Message          string `json:"message"`           // Notification
+	Title            string `json:"title"`             // Notification
+	NotificationType string `json:"notification_type"` // Notification
+	Source           string `json:"source"`            // SessionStart
+}
+
+// ParseInput decodes the hook JSON.
+func ParseInput(b []byte) (Input, error) {
+	var in Input
+	err := json.Unmarshal(b, &in)
+	return in, err
+}
+
+// attentionTypes are the Notification types that mean Claude is waiting
+// on the user (a permission prompt or a question). idle_prompt is not one:
+// it follows a finished turn, which Stop already marked done.
+var attentionTypes = map[string]bool{
+	"permission_prompt":      true,
+	"elicitation_dialog":     true,
+	"elicitation_url_dialog": true,
+	"agent_needs_input":      true,
+}
+
+// NeedsAttention reports whether a Notification asks for the user.
+func NeedsAttention(in Input) bool { return attentionTypes[in.NotificationType] }
+
+// ShouldName decides whether a prompt names the window: the first real
+// prompt of a session in this pane. named is the session id already named
+// there. Slash commands never name; /clear resets.
+func ShouldName(prompt, sessionID, named string) (name, reset bool) {
+	p := strings.TrimSpace(prompt)
+	switch {
+	case p == "/clear" || strings.HasPrefix(p, "/clear "):
+		return false, true
+	case p == "" || strings.HasPrefix(p, "/"):
+		return false, false
+	}
+	return named != sessionID || sessionID == "", false
+}
+
+const maxPrompt = 4000
+
+// Main is `tmux-sidebar hook [event]`. It always exits 0 and prints
+// nothing (UserPromptSubmit stdout would be added to Claude's context).
+func Main(args []string) int {
+	if os.Getenv("TMUX_SIDEBAR_NAMER") == "1" || os.Getenv("TMUX") == "" {
+		return 0
+	}
+	b, _ := io.ReadAll(io.LimitReader(os.Stdin, 8<<20))
+	in, _ := ParseInput(b)
+	event := in.HookEventName
+	if len(args) > 0 {
+		event = args[0]
+	}
+	pane := os.Getenv("TMUX_PANE")
+	if pane == "" {
+		pane = paneFromRegistry()
+	}
+	if pane == "" {
+		return 0
+	}
+	socket := tmux.SocketPath()
+	if event == "SessionStart" {
+		if in.Source == "clear" || in.Source == "startup" {
+			os.Remove(namer.NamedFile(socket, pane))
+		}
+		return 0
+	}
+	out, err := tmux.Run("display-message", "-p", "-t", pane, "#{window_id}\t#{session_name}\t#{@badge}\t#{window_name}",
+		";", "list-clients", "-F", notify.ClientFormat)
+	if err != nil {
+		return 0
+	}
+	lines := tmux.Lines(out)
+	if len(lines) == 0 {
+		return 0
+	}
+	w := strings.SplitN(lines[0], "\t", 4)
+	if len(w) != 4 {
+		return 0
+	}
+	win, sess, badge, wname := w[0], w[1], w[2], w[3]
+	clients := notify.ParseClients(lines[1:])
+	var cmds []string
+	switch event {
+	case "UserPromptSubmit":
+		if badge != "" {
+			cmds = append(cmds, "set -wu -t "+win+" @badge")
+		}
+		namedPath := namer.NamedFile(socket, pane)
+		prev, _ := os.ReadFile(namedPath)
+		name, reset := ShouldName(in.Prompt, in.SessionID, strings.TrimSpace(string(prev)))
+		if reset {
+			os.Remove(namedPath)
+		}
+		if name {
+			p := []rune(namer.Redact(strings.TrimSpace(in.Prompt)))
+			if len(p) > maxPrompt {
+				p = p[:maxPrompt]
+			}
+			namer.WriteFile(namer.PromptFile(socket, pane), []byte(string(p)))
+			namer.WriteFile(namedPath, []byte(in.SessionID+"\n"))
+			spawn("name", "--window", win)
+		}
+	case "PostToolUse":
+		// Claude moved on after a permission prompt.
+		if badge == "attention" {
+			cmds = append(cmds, "set -wu -t "+win+" @badge")
+		}
+	case "Stop":
+		if !notify.Watched(clients, win) && badge != "attention" {
+			cmds = append(cmds, "set -w -t "+win+" @badge done")
+		}
+		cmds = append(cmds, notify.ToastCmds(clients, win, "✓ "+sess+" · "+wname+" finished")...)
+		notify.Banner(clients, "Claude · "+sess, "✓ "+wname+" finished")
+	case "Notification":
+		if !NeedsAttention(in) {
+			return 0
+		}
+		if !notify.Watched(clients, win) {
+			cmds = append(cmds, "set -w -t "+win+" @badge attention")
+		}
+		cmds = append(cmds, notify.ToastCmds(clients, win, "! "+sess+" · "+wname+" needs you")...)
+		body := "! " + wname + " needs you"
+		if in.Message != "" {
+			body += ": " + in.Message
+		}
+		notify.Banner(clients, "Claude · "+sess, body)
+	default:
+		return 0
+	}
+	if len(cmds) > 0 {
+		runCmds(cmds)
+		ipc.Broadcast(ipc.ServerKey(socket), "refresh "+win)
+	}
+	return 0
+}
+
+// runCmds runs tmux command strings in one invocation through
+// `if-shell -F 1`, so each string is parsed by tmux itself.
+func runCmds(cmds []string) {
+	var a []string
+	for i, c := range cmds {
+		if i > 0 {
+			a = append(a, ";")
+		}
+		a = append(a, "if-shell", "-F", "1", c)
+	}
+	tmux.Run(a...)
+}
+
+// spawn starts `tmux-sidebar <args>` detached: its own session, no stdio,
+// not waited for.
+func spawn(args ...string) {
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	cmd := exec.Command(exe, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if cmd.Start() == nil {
+		cmd.Process.Release()
+	}
+}
+
+// paneFromRegistry finds the pane through Claude's session file when
+// $TMUX_PANE is missing: the hook's parent (or the shell's parent) is
+// Claude, and ~/.claude/sessions/<pid>.json records "<sess>:@w.%p".
+func paneFromRegistry() string {
+	pid := os.Getppid()
+	for i := 0; i < 3 && pid > 1; i++ {
+		b, err := os.ReadFile(filepath.Join(claude.Dir(), strconv.Itoa(pid)+".json"))
+		if err == nil {
+			var s claude.Session
+			if json.Unmarshal(b, &s) == nil && s.Pane() != "" {
+				return s.Pane()
+			}
+		}
+		pid = claude.Ppid(pid)
+	}
+	return ""
+}

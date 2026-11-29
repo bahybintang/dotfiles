@@ -115,6 +115,9 @@ fpath+=${ZDOTDIR:-~}/.zsh_functions
 # Custom applications
 [ -r ~/.zsh_applications ] && . ~/.zsh_applications
 
+# tmux window auto-naming command log (resolved next to this file, so no re-stow needed)
+[[ -n $TMUX && -r ${${(%):-%x}:A:h}/.zsh_tmux_namer ]] && . ${${(%):-%x}:A:h}/.zsh_tmux_namer
+
 # oh-my-posh
 eval "$(oh-my-posh init zsh --config $HOME/.config/oh-my-posh/config.toml)"
 

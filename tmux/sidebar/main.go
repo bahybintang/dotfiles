@@ -8,6 +8,8 @@ import (
 	"sort"
 
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/app"
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/hooks"
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/namer"
 )
 
 // commands maps a subcommand to its handler. Add new ones here.
@@ -19,6 +21,8 @@ var commands = map[string]func(args []string) int{
 	"resurrect-filter": app.ResurrectFilter,
 	"ui":               app.RunUI, // internal: the program in the sidebar pane
 	"msg":              app.Msg,   // internal: menu and confirm callbacks
+	"name":             namer.Main,
+	"hook":             hooks.Main, // Claude Code hooks (JSON on stdin)
 }
 
 func usage() {

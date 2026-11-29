@@ -1,0 +1,73 @@
+# tmux window auto-naming: log this pane's commands for `tmux-sidebar name`.
+#
+# Pure zsh: no process is spawned per command. Each pane keeps its last 20
+# command lines in $TMPDIR/tmux-sidebar-$UID/cmdlog/<socket>/<pane> as
+# "<epoch>\t<cwd>\t<command>", redacted before they touch the disk. The
+# namer merges the panes of a window. It is started in the background after
+# the 3rd command in a pane, and again when the pane's repo/folder changes
+# (it decides itself whether the window needs a new name).
+# Commands starting with a space are never logged.
+
+[[ -n $TMUX && -n $TMUX_PANE ]] || return 0
+
+zmodload zsh/datetime 2>/dev/null || return 0
+zmodload -F zsh/files b:zf_mkdir 2>/dev/null || return 0
+autoload -Uz add-zsh-hook
+
+typeset -g _tsn_bin=${TMUX_SIDEBAR_BIN:-$HOME/.local/bin/tmux-sidebar}
+typeset -g _tsn_dir=${TMPDIR:-/tmp}
+_tsn_dir=${_tsn_dir%/}/tmux-sidebar-$UID
+# Same key as namer.SockKey in the Go binary: the socket path, / -> _.
+typeset -g _tsn_file=$_tsn_dir/cmdlog/${${TMUX%%,*}//\//_}/${TMUX_PANE#%}
+typeset -ga _tsn_log=()
+typeset -gi _tsn_count=0
+typeset -g _tsn_root= _tsn_named_root=
+
+# _tsn_root: the git root above $PWD, else $PWD (stat calls only).
+_tsn_chpwd() {
+  local d=$PWD
+  while [[ $d != / && -n $d ]]; do
+    [[ -e $d/.git ]] && { _tsn_root=$d; return }
+    d=${d:h}
+  done
+  _tsn_root=$PWD
+}
+
+# Mask secret-looking content. Mirrors namer.Redact in the Go binary.
+_tsn_redact() {
+  emulate -L zsh -o extendedglob
+  local c=$1
+  c=${c//(#bi)([[:alnum:]_]#(token|secret|password|passwd|api_key|apikey)[[:alnum:]_]#=)[^[:space:]]##/${match[1]}***}
+  c=${c//(#bi)(--password[= ])[^[:space:]]##/${match[1]}***}
+  c=${c//(#b)([[:space:]]-p)[^[:space:]]##/${match[1]}***}
+  c=${c//(#bi)(authorization:[[:space:]]#)[^\"\']##/${match[1]}***}
+  c=${c//(#bi)(bearer[[:space:]]##)[^[:space:]\"\']##/${match[1]}***}
+  c=${c//AKIA[0-9A-Z](#c16)/AKIA***}
+  c=${c//sk-[A-Za-z0-9_-](#c8,)/sk-***}
+  c=${c//gh[pousr]_[A-Za-z0-9](#c20,)/gh_***}
+  c=${c//xox[abposr]-[A-Za-z0-9-]##/xox-***}
+  REPLY=$c
+}
+
+_tsn_preexec() {
+  emulate -L zsh -o extendedglob
+  local c=$1
+  [[ $c == [[:space:]]* || -z ${c//[[:space:]]/} ]] && return
+  c=${c//[[:cntrl:]]/ }
+  _tsn_redact "$c"
+  _tsn_log+=("$EPOCHSECONDS"$'\t'"$PWD"$'\t'"$REPLY")
+  (( $#_tsn_log > 20 )) && _tsn_log=("${(@)_tsn_log[-20,-1]}")
+  if [[ ! -d ${_tsn_file:h} ]]; then
+    zf_mkdir -p -m 700 ${_tsn_file:h} 2>/dev/null || return
+  fi
+  print -rl -- "${_tsn_log[@]}" >| $_tsn_file 2>/dev/null
+  (( ++_tsn_count ))
+  if (( _tsn_count == 3 )) || [[ _tsn_count -gt 3 && $_tsn_root != $_tsn_named_root ]]; then
+    _tsn_named_root=$_tsn_root
+    [[ -x $_tsn_bin ]] && $_tsn_bin name --pane $TMUX_PANE --auto </dev/null &>/dev/null &!
+  fi
+}
+
+_tsn_chpwd
+add-zsh-hook preexec _tsn_preexec
+add-zsh-hook chpwd _tsn_chpwd

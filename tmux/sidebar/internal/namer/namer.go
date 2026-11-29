@@ -1,0 +1,153 @@
+// Package namer names tmux windows after the task in them: a Claude task
+// prompt, or the recent shell commands and folders of the window's panes.
+// Providers are tried in the order of the config file; the first usable
+// name wins.
+package namer
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+)
+
+// Namer turns the window's input into a raw name.
+type Namer interface {
+	Name(ctx context.Context, in Input) (string, error)
+}
+
+// Provider is a registered Namer. Model providers get backoff after
+// failures and their output is sanitized; a non-model provider (local) is
+// the fallback, and its names are marked with ⌁ in the sidebar.
+type Provider struct {
+	ID    string
+	Model bool
+	New   func() Namer
+}
+
+var registry = map[string]Provider{}
+
+// Register adds a provider; each provider file calls it from init. Adding
+// a provider is one file plus one entry in config.toml.
+func Register(p Provider) { registry[p.ID] = p }
+
+// Input is what a window is named from. Only command lines and folder
+// names are ever collected, never pane output.
+type Input struct {
+	Prompt     string   // Claude task prompt; wins over commands
+	Commands   []string // recent commands across the window's panes, oldest first
+	Folders    []string // folder/repo label of each pane, active pane first
+	Fg         string   // foreground command of the active pane ("" for a shell)
+	ClaudeName string   // Claude session name, for the local fallback
+	Key        string   // dominant folder (repo root or cwd) of the window
+}
+
+// Empty reports whether there is nothing to name from.
+func (in Input) Empty() bool {
+	return in.Prompt == "" && len(in.Commands) == 0 && len(in.Folders) == 0 && in.Fg == ""
+}
+
+// maxPrompt bounds what is sent to a model.
+const maxPrompt = 1500
+
+// Text renders the input for a model. It never starts with "-", so it is
+// safe as the last argument of a command line.
+func (in Input) Text() string {
+	var b strings.Builder
+	if in.Prompt != "" {
+		p := in.Prompt
+		if r := []rune(p); len(r) > maxPrompt {
+			p = string(r[:maxPrompt]) + "…"
+		}
+		b.WriteString("Task prompt:\n" + p + "\n")
+		if len(in.Folders) > 0 {
+			b.WriteString("Folder: " + in.Folders[0] + "\n")
+		}
+		return b.String()
+	}
+	b.WriteString("Recent shell commands (oldest first):\n")
+	for _, c := range in.Commands {
+		b.WriteString("$ " + c + "\n")
+	}
+	if in.Fg != "" {
+		b.WriteString("Running now: " + in.Fg + "\n")
+	}
+	if len(in.Folders) > 0 {
+		b.WriteString("Folders: " + strings.Join(in.Folders, ", ") + "\n")
+	}
+	return b.String()
+}
+
+// Result is the chosen name and the provider that made it.
+type Result struct {
+	Name     string
+	Provider string
+	Fallback bool // made by a non-model provider
+}
+
+// Attempt records why a provider was passed over.
+type Attempt struct {
+	Provider string
+	Err      error
+}
+
+// ErrBackoff marks a model provider skipped because it failed recently.
+var ErrBackoff = errors.New("backing off after a recent failure")
+
+// errDiscarded marks model output that did not sanitize to a name.
+var errDiscarded = errors.New("output discarded by the sanitizer")
+
+// Chain runs the providers in order. backoff returns the state for a model
+// provider (nil = no backoff). It returns the first name and every failed
+// attempt before it.
+func Chain(ctx context.Context, ids []string, in Input, backoff func(id string) *Backoff, now func() time.Time) (Result, []Attempt) {
+	var tried []Attempt
+	for _, id := range ids {
+		p, ok := registry[id]
+		if !ok {
+			tried = append(tried, Attempt{id, errors.New("unknown provider")})
+			continue
+		}
+		var bo *Backoff
+		if p.Model && backoff != nil {
+			bo = backoff(id)
+		}
+		if bo != nil && bo.Active(now()) {
+			tried = append(tried, Attempt{id, ErrBackoff})
+			continue
+		}
+		raw, err := p.New().Name(ctx, in)
+		if err != nil {
+			if bo != nil {
+				bo.Fail(now())
+			}
+			tried = append(tried, Attempt{id, err})
+			continue
+		}
+		name := strings.TrimSpace(raw)
+		if p.Model {
+			if bo != nil {
+				bo.Reset() // the provider answered; a bad answer is not an outage
+			}
+			name = Sanitize(raw)
+		}
+		if name == "" {
+			tried = append(tried, Attempt{id, fmt.Errorf("%w: %.80q", errDiscarded, raw)})
+			continue
+		}
+		return Result{Name: name, Provider: id, Fallback: !p.Model}, tried
+	}
+	return Result{}, tried
+}
+
+// Providers lists the registered provider ids.
+func Providers() []string {
+	var out []string
+	for id := range registry {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
