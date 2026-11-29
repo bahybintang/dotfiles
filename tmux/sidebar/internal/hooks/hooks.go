@@ -1,7 +1,7 @@
 // Package hooks is the Claude Code hook entrypoint, `tmux-sidebar hook
-// <event>`, for UserPromptSubmit, Stop, Notification, SessionStart and
-// PostToolUse. It must never slow Claude down: two tmux calls at most, and
-// naming runs in a detached process.
+// <event>`. The hooks own each Claude pane's state in pane options, which
+// the sidebar reads in its snapshot. A hook must never slow Claude down:
+// two tmux calls at most, and naming runs in a detached process.
 package hooks
 
 import (
@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/claude"
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/ipc"
@@ -23,15 +24,32 @@ import (
 
 // Input is the part of Claude Code's hook JSON (stdin) we use.
 type Input struct {
-	SessionID        string `json:"session_id"`
-	TranscriptPath   string `json:"transcript_path"`
-	Cwd              string `json:"cwd"`
-	HookEventName    string `json:"hook_event_name"`
-	Prompt           string `json:"prompt"`            // UserPromptSubmit
-	Message          string `json:"message"`           // Notification
-	Title            string `json:"title"`             // Notification
-	NotificationType string `json:"notification_type"` // Notification
-	Source           string `json:"source"`            // SessionStart
+	SessionID            string `json:"session_id"`
+	TranscriptPath       string `json:"transcript_path"`
+	Cwd                  string `json:"cwd"`
+	HookEventName        string `json:"hook_event_name"`
+	Prompt               string `json:"prompt"`                 // UserPromptSubmit
+	Message              string `json:"message"`                // Notification
+	Title                string `json:"title"`                  // Notification
+	NotificationType     string `json:"notification_type"`      // Notification
+	Source               string `json:"source"`                 // SessionStart
+	LastAssistantMessage text   `json:"last_assistant_message"` // Stop
+	ErrorType            text   `json:"error_type"`             // StopFailure
+	Error                text   `json:"error"`
+	ErrorMessage         text   `json:"error_message"`
+	ErrorDetails         text   `json:"error_details"`
+}
+
+// text is a JSON string, or "" for anything else (an object, a number):
+// fields whose shape we do not control must not fail the whole decode.
+type text string
+
+func (t *text) UnmarshalJSON(b []byte) error {
+	var s string
+	if json.Unmarshal(b, &s) == nil {
+		*t = text(s)
+	}
+	return nil
 }
 
 // ParseInput decodes the hook JSON.
@@ -41,18 +59,12 @@ func ParseInput(b []byte) (Input, error) {
 	return in, err
 }
 
-// attentionTypes are the Notification types that mean Claude is waiting
-// on the user (a permission prompt or a question). idle_prompt is not one:
-// it follows a finished turn, which Stop already marked done.
-var attentionTypes = map[string]bool{
-	"permission_prompt":      true,
-	"elicitation_dialog":     true,
-	"elicitation_url_dialog": true,
-	"agent_needs_input":      true,
-}
+// metaNotifications change nothing: idle_prompt follows a turn Stop has
+// already handled, auth_success is not about the task.
+var metaNotifications = map[string]bool{"idle_prompt": true, "auth_success": true}
 
 // NeedsAttention reports whether a Notification asks for the user.
-func NeedsAttention(in Input) bool { return attentionTypes[in.NotificationType] }
+func NeedsAttention(in Input) bool { return !metaNotifications[in.NotificationType] }
 
 // ShouldName decides whether a prompt names the window: the first real
 // prompt of a session in this pane. named is the session id a model already
@@ -100,25 +112,25 @@ func Main(args []string) int {
 		return 0
 	}
 	socket := tmux.SocketPath()
+	st := State{Pane: pane}
 	switch event {
-	case "SessionStart":
-		if in.Source == "clear" || in.Source == "startup" {
+	case "SessionStart", "SessionEnd":
+		if event == "SessionStart" && (in.Source == "clear" || in.Source == "startup") {
 			os.Remove(namer.NamedFile(socket, pane))
 		}
-		return 0
-	case "PostToolUse":
-		postToolUse(socket, pane)
+		runCmds(Plan(event, st, in, nil, time.Now()))
+		ipc.Broadcast(ipc.ServerKey(socket), "refresh")
 		return 0
 	case "Notification":
 		if !NeedsAttention(in) {
 			return 0
 		}
-	case "UserPromptSubmit", "Stop":
+	case "UserPromptSubmit", "Stop", "StopFailure", "PostToolUse":
 	default:
 		return 0
 	}
-	q := []string{"display-message", "-p", "-t", pane, "#{window_id}\t#{session_name}\t#{@badge}\t#{pane_pid}\t#{window_name}"}
-	if event != "UserPromptSubmit" {
+	q := []string{"display-message", "-p", "-t", pane, stateFormat}
+	if event != "UserPromptSubmit" && event != "PostToolUse" {
 		q = append(q, ";", "list-clients", "-F", notify.ClientFormat)
 	}
 	out, err := tmux.Run(q...)
@@ -129,64 +141,196 @@ func Main(args []string) int {
 	if len(lines) == 0 {
 		return 0
 	}
-	w := strings.SplitN(lines[0], "\t", 5)
-	if len(w) != 5 {
+	st, ok := parseState(lines[0], pane)
+	if !ok {
 		return 0
 	}
-	win, sess, badge, wname := w[0], w[1], w[2], w[4]
-	panePid, _ := strconv.Atoi(w[3])
 	clients := notify.ParseClients(lines[1:])
-	var cmds []string
+	cmds := Plan(event, st, in, clients, time.Now())
 	switch event {
 	case "UserPromptSubmit":
-		if badge != "" {
-			cmds = append(cmds, "set -wu -t "+win+" @badge")
-		}
 		namedPath := namer.NamedFile(socket, pane)
-		rec, _, have := namer.ReadRecord(namedPath, panePid)
+		rec, _, have := namer.ReadRecord(namedPath, st.PanePid)
 		name, reset := ShouldName(in.Prompt, in.SessionID, rec.Session, have)
 		if reset {
 			os.Remove(namedPath)
 		}
 		p := []rune(namer.Redact(strings.TrimSpace(in.Prompt)))
-		if name && len(p) > 0 && panePid > 0 {
+		if name && len(p) > 0 && st.PanePid > 0 && !injected(in.Prompt) {
 			if len(p) > maxPrompt {
 				p = p[:maxPrompt]
 			}
-			namer.WriteFile(namer.PromptFile(socket, pane), namer.Record{Pid: panePid, Session: in.SessionID, Body: string(p)}.Encode())
+			namer.WriteFile(namer.PromptFile(socket, pane), namer.Record{Pid: st.PanePid, Session: in.SessionID, Body: string(p)}.Encode())
 			if in.SessionID == "" {
 				// No id to tell sessions apart: one attempt per pane process.
-				namer.WriteFile(namedPath, namer.Record{Pid: panePid}.Encode())
+				namer.WriteFile(namedPath, namer.Record{Pid: st.PanePid}.Encode())
 			}
 			// The namer writes the named record itself, after a model name.
-			spawn("name", "--window", win)
+			// It names this pane ("claude: <task>") and the window.
+			spawn("name", "--window", st.Window, "--claude-pane", pane)
 		}
 	case "Stop":
-		// An existing "!" stays: attention outranks done, and the question
-		// Claude asked is still unanswered until the next prompt or tool run.
-		if !notify.Watched(clients, win) && badge != "attention" {
-			cmds = append(cmds, "set -w -t "+win+" @badge done")
-		}
-		cmds = append(cmds, notify.ToastCmds(clients, win, "✓ "+sess+" · "+wname+" finished")...)
-		notify.Banner(clients, "Claude · "+sess, "✓ "+wname+" finished")
+		notify.Banner(clients, "Claude · "+st.Session, "✓ "+st.WindowName+" finished")
 	case "Notification":
-		if !notify.Watched(clients, win) {
-			cmds = append(cmds, "set -w -t "+win+" @badge attention")
-		}
-		cmds = append(cmds, notify.ToastCmds(clients, win, "! "+sess+" · "+wname+" needs you")...)
-		body := "! " + wname + " needs you"
+		body := "! " + st.WindowName + " needs you"
 		if in.Message != "" {
 			body += ": " + in.Message
 		}
-		notify.Banner(clients, "Claude · "+sess, body)
-	default:
-		return 0
+		notify.Banner(clients, "Claude · "+st.Session, body)
 	}
 	if len(cmds) > 0 {
 		runCmds(cmds)
-		ipc.Broadcast(ipc.ServerKey(socket), "refresh "+win)
+		ipc.Broadcast(ipc.ServerKey(socket), "refresh "+st.Window)
 	}
 	return 0
+}
+
+// stateFormat is what a hook reads about its pane, in one tmux call. The
+// window name is last: it may hold anything.
+const stateFormat = "#{window_id}\t#{session_name}\t#{@badge}\t#{pane_pid}\t#{@pane_badge}\t#{pane_active}\t#{@pane_status}\t#{@pane_started_at}\t#{window_name}"
+
+// State is the hook's pane and window as tmux reported them.
+type State struct {
+	Pane, Window, Session, WindowName string
+	Badge, PaneBadge                  string // @badge of the window, @pane_badge of the pane
+	Status, StartedAt                 string // @pane_status, @pane_started_at
+	PanePid                           int
+	PaneActive                        bool
+}
+
+func parseState(l, pane string) (State, bool) {
+	f := strings.SplitN(l, "\t", 9)
+	if len(f) != 9 {
+		return State{}, false
+	}
+	pid, _ := strconv.Atoi(f[3])
+	return State{Pane: pane, Window: f[0], Session: f[1], Badge: f[2], PanePid: pid,
+		PaneBadge: f[4], PaneActive: f[5] == "1", Status: f[6], StartedAt: f[7], WindowName: f[8]}, true
+}
+
+// maxPreview bounds a prompt or reply kept in @pane_prompt (the sidebar
+// shows two lines of it at most).
+const maxPreview = 200
+
+// Preview is s redacted, on one line, without "|", cut for @pane_prompt.
+func Preview(s string) string {
+	p := strings.ReplaceAll(namer.Redact(strings.TrimSpace(s)), "|", " ")
+	p = strings.Join(strings.Fields(p), " ")
+	if r := []rune(p); len(r) > maxPreview {
+		p = string(r[:maxPreview]) + "…"
+	}
+	return p
+}
+
+// injected reports a prompt Claude Code wrote itself (reminders, task
+// notifications), which says nothing about the task.
+func injected(p string) bool {
+	return strings.Contains(p, "<system-reminder>") || strings.Contains(p, "<task-notification>") || strings.Contains(p, "<task-")
+}
+
+// Pane options the hooks own; SessionEnd removes them all.
+var paneState = []string{"@pane_status", "@pane_attention", "@pane_wait_reason", "@pane_prompt", "@pane_prompt_source", "@pane_started_at", "@pane_badge"}
+
+// Plan is the tmux commands an event runs. Pane state: running from a
+// prompt (or any tool use after a wait: no hook fires when a permission is
+// granted), waiting on a Notification, idle on Stop and SessionStart,
+// error on StopFailure, gone on SessionEnd. Badges keep their meaning: set
+// only where nobody looks (the window when no focused client views it, the
+// pane when it is also not the current one), cleared by the next prompt.
+func Plan(event string, st State, in Input, clients []notify.Client, now time.Time) []string {
+	win, pane := st.Window, st.Pane
+	set := func(opt, val string) string { return "set -p -t " + pane + " " + opt + " " + tmux.Quote(val) }
+	unset := func(opts ...string) []string {
+		var out []string
+		for _, o := range opts {
+			out = append(out, "set -pu -t "+pane+" "+o)
+		}
+		return out
+	}
+	secs := strconv.FormatInt(now.Unix(), 10)
+	winWatched := notify.Watched(clients, win)
+	paneWatched := winWatched && st.PaneActive
+	var cmds []string
+	switch event {
+	case "SessionStart":
+		cmds = append(cmds, set("@pane_status", "idle"))
+		cmds = append(cmds, unset("@pane_attention", "@pane_wait_reason", "@pane_prompt", "@pane_prompt_source", "@pane_started_at", "@pane_badge")...)
+	case "SessionEnd":
+		cmds = append(cmds, unset(paneState...)...)
+		// A model's "claude: <task>" name ends with the session; a name
+		// the user typed stays.
+		cmds = append(cmds, "if -F -t "+pane+" '#{@pane_name_locked}' '' 'set -pu -t "+pane+" @pane_name'")
+	case "UserPromptSubmit":
+		if st.Badge != "" {
+			cmds = append(cmds, "set -wu -t "+win+" @badge")
+		}
+		cmds = append(cmds, set("@pane_status", "running"), set("@pane_started_at", secs))
+		cmds = append(cmds, unset("@pane_attention", "@pane_wait_reason", "@pane_badge")...)
+		p := strings.TrimSpace(in.Prompt)
+		switch {
+		case p == "/clear" || strings.HasPrefix(p, "/clear "):
+			cmds = append(cmds, unset("@pane_prompt", "@pane_prompt_source")...)
+		case p != "" && !strings.HasPrefix(p, "/") && !injected(p):
+			if pv := Preview(p); pv != "" {
+				cmds = append(cmds, set("@pane_prompt", pv), set("@pane_prompt_source", "user"))
+			}
+		}
+	case "PostToolUse":
+		if st.Badge == "attention" {
+			cmds = append(cmds, "set -wu -t "+win+" @badge")
+		}
+		if st.PaneBadge == "attention" {
+			cmds = append(cmds, unset("@pane_badge")...)
+		}
+		if st.Status != "running" {
+			cmds = append(cmds, set("@pane_status", "running"))
+			cmds = append(cmds, unset("@pane_attention", "@pane_wait_reason")...)
+			if st.StartedAt == "" {
+				cmds = append(cmds, set("@pane_started_at", secs))
+			}
+		}
+	case "Notification":
+		cmds = append(cmds, set("@pane_status", "waiting"), set("@pane_attention", "1"))
+		if r := Preview(in.NotificationType); r != "" {
+			cmds = append(cmds, set("@pane_wait_reason", r))
+		} else {
+			cmds = append(cmds, unset("@pane_wait_reason")...)
+		}
+		if !winWatched {
+			cmds = append(cmds, "set -w -t "+win+" @badge attention")
+		}
+		if !paneWatched {
+			cmds = append(cmds, set("@pane_badge", "attention"))
+		}
+		cmds = append(cmds, notify.ToastCmds(clients, win, "! "+st.Session+" · "+st.WindowName+" needs you")...)
+	case "Stop":
+		cmds = append(cmds, set("@pane_status", "idle"))
+		cmds = append(cmds, unset("@pane_attention", "@pane_wait_reason", "@pane_started_at")...)
+		if r := Preview(string(in.LastAssistantMessage)); r != "" {
+			cmds = append(cmds, set("@pane_prompt", r), set("@pane_prompt_source", "response"))
+		}
+		// An existing "!" stays: attention outranks done, and the question
+		// Claude asked is still unanswered until the next prompt or tool run.
+		if !winWatched && st.Badge != "attention" {
+			cmds = append(cmds, "set -w -t "+win+" @badge done")
+		}
+		if !paneWatched && st.PaneBadge != "attention" {
+			cmds = append(cmds, set("@pane_badge", "done"))
+		}
+		cmds = append(cmds, notify.ToastCmds(clients, win, "✓ "+st.Session+" · "+st.WindowName+" finished")...)
+	case "StopFailure":
+		reason := "error"
+		for _, r := range []text{in.ErrorType, in.Error, in.ErrorMessage, in.ErrorDetails} {
+			if p := Preview(string(r)); p != "" {
+				reason = p
+				break
+			}
+		}
+		cmds = append(cmds, set("@pane_status", "error"), set("@pane_wait_reason", reason))
+		cmds = append(cmds, unset("@pane_attention", "@pane_started_at")...)
+		cmds = append(cmds, notify.ToastCmds(clients, win, "✕ "+st.Session+" · "+st.WindowName+" failed: "+reason)...)
+	}
+	return cmds
 }
 
 // runCmds runs tmux command strings in one invocation through
@@ -200,21 +344,6 @@ func runCmds(cmds []string) {
 		a = append(a, "if-shell", "-F", "1", c)
 	}
 	tmux.Run(a...)
-}
-
-// postToolUse clears the attention badge of the pane's window: Claude
-// moved on after a permission prompt. One tmux call in the common case.
-func postToolUse(socket, pane string) {
-	out, err := tmux.Run("display-message", "-p", "-t", pane, "#{window_id}\t#{@badge}")
-	if err != nil {
-		return
-	}
-	win, badge, _ := strings.Cut(strings.TrimSpace(out), "\t")
-	if badge != "attention" || win == "" {
-		return
-	}
-	tmux.Run("set", "-wu", "-t", win, "@badge")
-	ipc.Broadcast(ipc.ServerKey(socket), "refresh "+win)
 }
 
 // spawn starts `tmux-sidebar <args>` detached: its own session, no stdio,

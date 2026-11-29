@@ -49,6 +49,15 @@ type Pane struct {
 	Dead     bool
 	Cmd      string
 	Path     string
+	Name     string // @pane_name: a model or manual name
+	Badge    string // @pane_badge: "done" | "attention" | ""
+	// Claude state the hooks keep in pane options.
+	State     string // @pane_status: running | waiting | idle | error
+	Attention bool   // @pane_attention
+	Reason    string // @pane_wait_reason
+	Prompt    string // @pane_prompt: the last prompt or reply, redacted and cut
+	Response  bool   // @pane_prompt_source is "response"
+	Started   int64  // @pane_started_at, unix seconds
 }
 
 // Client is one client attached to the session.
@@ -75,7 +84,7 @@ const (
 	clean        = "s/[[#:cntrl#:]]/ /:"
 	cleanPath    = "#{?#{==:#{s/[[#:cntrl#:]]//:pane_current_path},#{pane_current_path}},#{pane_current_path},}"
 	windowFormat = "#{window_id}\t#{window_index}\t#{window_active}\t#{window_last_flag}\t#{window_width}\t#{window_height}\t#{window_zoomed_flag}\t#{" + clean + "@badge}\t#{@name_fallback}\t#{@name_locked}\t#{" + clean + "window_name}\t."
-	paneFormat   = "#{window_id}\t#{pane_id}\t#{pane_active}\t#{" + clean + "@tmux_sidebar_role}\t#{pane_floating_flag}\t#{pane_left}\t#{pane_top}\t#{pane_width}\t#{pane_height}\t#{pane_pid}\t#{pane_dead}\t#{" + clean + "pane_current_command}\t" + cleanPath + "\t."
+	paneFormat   = "#{window_id}\t#{pane_id}\t#{pane_active}\t#{" + clean + "@tmux_sidebar_role}\t#{pane_floating_flag}\t#{pane_left}\t#{pane_top}\t#{pane_width}\t#{pane_height}\t#{pane_pid}\t#{pane_dead}\t#{" + clean + "pane_current_command}\t" + cleanPath + "\t#{" + clean + "@pane_name}\t#{" + clean + "@pane_badge}\t#{" + clean + "@pane_status}\t#{@pane_attention}\t#{" + clean + "@pane_wait_reason}\t#{" + clean + "@pane_prompt}\t#{" + clean + "@pane_prompt_source}\t#{" + clean + "@pane_started_at}\t."
 	clientFormat = "#{" + clean + "client_name}\t#{client_control_mode}\t#{" + clean + "client_flags}\t."
 )
 
@@ -107,7 +116,7 @@ func ParseSnapshot(windows, panes, clients []string) (Snapshot, error) {
 		})
 	}
 	for _, l := range panes {
-		f, err := fields("pane", l, 13)
+		f, err := fields("pane", l, 21)
 		if err != nil {
 			return Snapshot{}, err
 		}
@@ -115,6 +124,8 @@ func ParseSnapshot(windows, panes, clients []string) (Snapshot, error) {
 			Window: f[0], ID: f[1], Active: f[2] == "1", Role: f[3], Floating: f[4] == "1",
 			Left: atoi(f[5]), Top: atoi(f[6]), Width: atoi(f[7]), Height: atoi(f[8]),
 			Pid: atoi(f[9]), Dead: f[10] == "1", Cmd: f[11], Path: f[12],
+			Name: f[13], Badge: f[14], State: f[15], Attention: f[16] == "1", Reason: f[17],
+			Prompt: f[18], Response: f[19] == "response", Started: int64(atoi(f[20])),
 		})
 	}
 	for _, l := range clients {
@@ -261,54 +272,169 @@ func ClaudeByPane(s Snapshot, sessions []claude.Session, ppid func(int) int) map
 	return out
 }
 
-// BuildRows merges tmux state and Claude state into sidebar rows.
-// lastActive maps a window to its most recently active user pane.
+// BuildRows merges tmux state and Claude state into sidebar rows, one
+// item per user pane. lastActive maps a window to its most recently active
+// user pane.
 func BuildRows(s Snapshot, byPane map[string][]claude.Session, lastActive map[string]string, home string) []ui.Row {
 	rows := make([]ui.Row, 0, len(s.Windows))
 	for _, w := range s.Windows {
-		r := ui.Row{ID: w.ID, Index: w.Index, Name: w.Name, Active: w.Active, Badge: w.Badge, Fallback: w.Fallback}
+		r := ui.Row{ID: w.ID, Index: w.Index, Name: w.Name, Active: w.Active, Fallback: w.Fallback}
 		users := s.UserPanes(w.ID)
-		var ref *Pane
-		busy, claudeSeen := false, false
+		cur := currentPane(users, lastActive[w.ID])
+		// A window badge no pane carries (an older hook, or a single pane)
+		// belongs to its Claude pane, else its current one.
+		orphan := w.Badge
+		for _, p := range users {
+			if badgeRank(p.Badge) >= badgeRank(orphan) {
+				orphan = ""
+			}
+		}
+		owner := cur
 		for i := range users {
-			cs := byPane[users[i].ID]
-			if len(cs) == 0 {
-				continue
-			}
-			claudeSeen = true
-			if ref == nil {
-				ref = &users[i]
-			}
-			for _, c := range cs {
-				if c.Busy() {
-					busy = true
-				}
+			if len(byPane[users[i].ID]) > 0 {
+				owner = &users[i]
+				break
 			}
 		}
-		switch {
-		case busy:
-			r.Dot = ui.DotBusy
-		case claudeSeen && w.Active:
-			r.Dot = ui.DotClaude
-		case claudeSeen:
-			r.Dot = ui.DotNeedsYou
-		}
-		if ref == nil {
-			for i := range users {
-				if users[i].ID == lastActive[w.ID] || (ref == nil && users[i].Active) {
-					ref = &users[i]
-				}
+		for i := range users {
+			p := users[i]
+			cs := byPane[p.ID]
+			badge := p.Badge
+			if owner != nil && owner.ID == p.ID {
+				badge = maxBadge(badge, orphan)
 			}
-		}
-		if ref == nil && len(users) > 0 {
-			ref = &users[0]
-		}
-		if ref != nil {
-			r.Branch, r.Folder = Detail(ref.Path, home)
+			pr := ui.PaneRow{
+				ID: p.ID, Name: PaneName(p, cs, home), Label: paneLabel(p, cs),
+				Status: PaneStatus(p, badge, cs), Active: cur != nil && cur.ID == p.ID,
+				Claude: len(cs) > 0,
+			}
+			pr.Branch, pr.Folder = Detail(p.Path, home)
+			if pr.Claude {
+				// Hook state counts only while Claude still runs in the
+				// pane: a crash leaves the options behind.
+				pr.Prompt, pr.Response, pr.Reason, pr.Started = p.Prompt, p.Response, p.Reason, p.Started
+			}
+			r.Panes = append(r.Panes, pr)
+			r.Status = max(r.Status, pr.Status)
+			r.Badge = maxBadge(r.Badge, badge)
 		}
 		rows = append(rows, r)
 	}
 	return rows
+}
+
+// PaneStatus is the one place a pane's state is decided. The hooks' pane
+// options lead and the session registry backs them up (older hooks, a
+// missed event): a failed turn, then waiting for the user (attention
+// included), then running, then a finished turn not looked at, then idle.
+// Without a live Claude in the pane there is no Claude state.
+func PaneStatus(p Pane, badge string, cs []claude.Session) ui.Status {
+	if len(cs) == 0 {
+		return ui.StatusNone
+	}
+	busy, known := false, false
+	for _, c := range cs {
+		busy = busy || c.Busy()
+		known = known || c.Status != ""
+	}
+	switch {
+	case p.State == "error":
+		return ui.StatusError
+	case p.Attention || p.State == "waiting" || badge == "attention":
+		return ui.StatusWait
+	// The registry has the last word on running: an Esc interrupt fires no
+	// Stop hook, and @pane_status would stay "running".
+	case busy || (p.State == "running" && !known):
+		return ui.StatusBusy
+	case badge == "done":
+		return ui.StatusDone
+	}
+	return ui.StatusIdle
+}
+
+// paneLabel is a lone pane's item line: what runs in it, "" for a shell.
+func paneLabel(p Pane, cs []claude.Session) string {
+	switch {
+	case len(cs) > 0:
+		return "claude"
+	case IsShell(p.Cmd):
+		return ""
+	}
+	return p.Cmd
+}
+
+// currentPane is the window's current user pane: the last one active (the
+// sidebar may hold tmux's focus), else tmux's active one, else the first.
+func currentPane(users []Pane, last string) *Pane {
+	var act *Pane
+	for i := range users {
+		if users[i].ID == last {
+			return &users[i]
+		}
+		if act == nil && users[i].Active {
+			act = &users[i]
+		}
+	}
+	if act == nil && len(users) > 0 {
+		act = &users[0]
+	}
+	return act
+}
+
+// badgeRank orders badges: attention outranks done.
+func badgeRank(b string) int {
+	switch b {
+	case "attention":
+		return 2
+	case "done":
+		return 1
+	}
+	return 0
+}
+
+func maxBadge(a, b string) string {
+	if badgeRank(b) > badgeRank(a) {
+		return b
+	}
+	return a
+}
+
+// PaneName is what a pane row shows: @pane_name (a model or manual name),
+// else a local one at no cost: "claude: <session name>" for Claude, else
+// "<command> · <folder>".
+func PaneName(p Pane, cs []claude.Session, home string) string {
+	if p.Name != "" {
+		return p.Name
+	}
+	folder := FolderLabel(p.Path, home)
+	if len(cs) > 0 {
+		if cs[0].Name != "" {
+			return "claude: " + cs[0].Name
+		}
+		return joinDot("claude", folder)
+	}
+	return joinDot(strings.TrimPrefix(p.Cmd, "-"), folder)
+}
+
+func joinDot(a, b string) string {
+	switch {
+	case a == "":
+		return b
+	case b == "":
+		return a
+	}
+	return a + " · " + b
+}
+
+// FolderLabel is the last element of path, "~" for home.
+func FolderLabel(path, home string) string {
+	switch {
+	case path == "":
+		return ""
+	case path == home:
+		return "~"
+	}
+	return filepath.Base(path)
 }
 
 // Detail is what the second row line can show for a window in path: its
@@ -371,30 +497,59 @@ func GitBranch(dir string) string {
 	}
 }
 
-// BusyWindows is the set of rows whose Claude session is working.
-func BusyWindows(rows []ui.Row) map[string]bool {
+// BusyPanes is the set of user panes whose Claude session is working.
+func BusyPanes(s Snapshot, byPane map[string][]claude.Session) map[string]bool {
 	out := map[string]bool{}
-	for _, r := range rows {
-		if r.Dot == ui.DotBusy {
-			out[r.ID] = true
+	for _, p := range s.Panes {
+		for _, c := range byPane[p.ID] {
+			if p.Role == "" && c.Busy() {
+				out[p.ID] = true
+			}
+		}
+	}
+	return out
+}
+
+// PaneAttentionToClear is AttentionToClear for @pane_badge: the panes
+// whose Claude turned busy since the previous build (wasBusy, nil when
+// there is none).
+func PaneAttentionToClear(s Snapshot, busy, wasBusy map[string]bool) []string {
+	if wasBusy == nil {
+		return nil
+	}
+	var out []string
+	for _, p := range s.Panes {
+		if p.Badge == "attention" && busy[p.ID] && !wasBusy[p.ID] {
+			out = append(out, p.ID)
+		}
+	}
+	return out
+}
+
+// BusyWindows is the set of windows with a working Claude.
+func BusyWindows(s Snapshot, busyPanes map[string]bool) map[string]bool {
+	out := map[string]bool{}
+	for _, p := range s.Panes {
+		if busyPanes[p.ID] {
+			out[p.Window] = true
 		}
 	}
 	return out
 }
 
 // AttentionToClear returns the windows whose "!" (attention) badge is
-// answered: their Claude session has turned busy since the previous build
-// (wasBusy). Only a transition counts, so a badge set while the session
-// still reports busy (a permission prompt) stays until work resumes.
-// wasBusy nil means there is no previous build.
-func AttentionToClear(rows []ui.Row, wasBusy map[string]bool) []string {
+// answered: their Claude has turned busy since the previous build
+// (wasBusy, nil when there is none). Only a transition counts, so a badge
+// set while the session still reports busy (a permission prompt) stays
+// until work resumes.
+func AttentionToClear(s Snapshot, busy, wasBusy map[string]bool) []string {
 	if wasBusy == nil {
 		return nil
 	}
 	var out []string
-	for _, r := range rows {
-		if r.Badge == "attention" && r.Dot == ui.DotBusy && !wasBusy[r.ID] {
-			out = append(out, r.ID)
+	for _, w := range s.Windows {
+		if w.Badge == "attention" && busy[w.ID] && !wasBusy[w.ID] {
+			out = append(out, w.ID)
 		}
 	}
 	return out

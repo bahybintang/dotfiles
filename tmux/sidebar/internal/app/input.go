@@ -9,6 +9,18 @@ import (
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/ui"
 )
 
+const (
+	// ownSelectGrace: a pane change this soon after the sidebar's own
+	// select-pane is ours, not the user leaving.
+	ownSelectGrace = 400 * time.Millisecond
+	// focusGrace: after a focus-in report, wait this long for the mouse
+	// press that explains it (a click) before handing focus back.
+	focusGrace = 150 * time.Millisecond
+	// kbdClickGrace: a delayed outside-click report this soon after the
+	// sidebar took focus is from an earlier click.
+	kbdClickGrace = time.Second
+)
+
 // onInput handles one mouse or key event; true means tmux state must be
 // re-synced (expand/collapse, window switched, ...).
 func (s *Sidebar) onInput(in ui.Input) bool {
@@ -24,42 +36,47 @@ func (s *Sidebar) onInput(in ui.Input) bool {
 		s.expanded = true
 		dirty = true
 	}
-	if !s.pinned {
+	if !s.pinned && !s.kbd {
 		s.armCollapse()
 	}
 	// Hit-test in the geometry on screen: the pane's current width. Rows
-	// move when the rail expands (one line per row becomes two), and the
-	// resize lands after this event.
-	hit := ui.HitTest(s.view(), m.X, m.Y)
+	// move when the rail expands, and the resize lands after this event.
+	hit := s.hitAt(m.X, m.Y)
 	s.setHover(hit)
 	if m.Wheel != 0 {
 		return dirty
 	}
 	switch {
 	case m.Motion:
-		if s.pressed != nil && s.pressed.button == ui.ButtonLeft && s.pressed.hit.Kind == ui.HitRow && hit.Kind == ui.HitRow {
+		if s.pressed != nil && s.pressed.button == ui.ButtonLeft && s.pressed.hit.Kind == ui.HitRow && !s.pressed.hit.IsPane() && hit.Kind == ui.HitRow {
 			s.dragTo = hit.Row
 		}
 		return dirty
 	case m.Press:
+		// Any click focuses the sidebar (tmux's binding selected the pane),
+		// except on the collapse button.
+		if hit.Kind != ui.HitButton {
+			s.enterKbd()
+		}
 		switch m.Button {
 		case ui.ButtonLeft:
 			s.pressed = &press{hit: hit, button: m.Button, x: m.X, y: m.Y, width: s.w}
 			s.dragTo = -1
 		case ui.ButtonMiddle:
-			if hit.Kind == ui.HitRow {
+			if hit.IsPane() {
+				s.closePane(s.rows[hit.Row].Panes[hit.Pane].ID)
+			} else if hit.Kind == ui.HitRow {
 				s.closeWindow(s.rows[hit.Row].ID)
-				return true
 			}
 		case ui.ButtonRight:
 			if hit.Kind == ui.HitRow {
+				s.setCursor(hit)
 				// Opened after the sync that widens the pane: resizing the
 				// pane under an open menu closes it.
-				s.menuReq = &menuReq{row: hit.Row, x: m.X, y: m.Y}
-				return true
+				s.menuReq = &menuReq{hit: hit, x: m.X, y: m.Y}
 			}
 		}
-		return s.restoreFocus() || dirty
+		return true
 	default: // release
 		p := s.pressed
 		s.pressed = nil
@@ -70,32 +87,53 @@ func (s *Sidebar) onInput(in ui.Input) bool {
 		}
 		hit, dragTo = releaseTarget(p, m, hit, dragTo, s.w)
 		switch {
-		case p.hit.Kind == ui.HitRow && dragTo >= 0 && dragTo != p.hit.Row && hit.Kind == ui.HitRow:
+		case p.hit.Kind == ui.HitRow && !p.hit.IsPane() && dragTo >= 0 && dragTo != p.hit.Row && hit.Kind == ui.HitRow:
 			s.reorder(p.hit.Row, dragTo)
-		case p.hit.Kind == ui.HitRow && hit.Kind == ui.HitRow && hit.Row == p.hit.Row:
-			id := s.rows[hit.Row].ID
+		case p.hit.Kind == ui.HitRow && hit == p.hit:
+			s.setCursor(hit)
+			id := s.hitID(hit)
 			if s.lastClick.row == id && time.Since(s.lastClick.at) < doubleClick {
 				s.lastClick = click{}
-				s.startEdit(id)
+				s.startEditHit(hit, false)
 				return true
 			}
 			s.lastClick = click{row: id, at: time.Now()}
-			s.selectWindow(id)
+			s.selectHit(hit, false)
 		case p.hit.Kind == ui.HitPlus && hit.Kind == ui.HitPlus:
+			s.exitKbd(false)
 			s.newWindow("")
+		case p.hit.Kind == ui.HitSearch && hit.Kind == ui.HitSearch:
+			s.openSearch()
+		case p.hit.Kind == ui.HitButton && hit.Kind == ui.HitButton:
+			s.toggleCollapsed()
+			if s.kbd {
+				s.exitKbd(true)
+			}
 		}
-		s.restoreFocus()
 		return true
 	}
 }
 
+// hitAt hit-tests in the frame on screen when there is one at this width
+// (the geometry render recorded), else in a fresh layout.
+func (s *Sidebar) hitAt(x, y int) ui.Hit {
+	if s.geomOK && s.geom.Width == s.w && s.geom.Height == s.h {
+		return s.geom.Hit(x, y)
+	}
+	return ui.HitTest(s.view(), x, y)
+}
+
 func (s *Sidebar) setHover(hit ui.Hit) {
-	s.hover, s.hoverPlus = -1, false
+	s.hover, s.hoverPane, s.hoverPlus, s.hoverSearch, s.hoverButton = -1, -1, false, false, false
 	switch hit.Kind {
+	case ui.HitButton:
+		s.hoverButton = true
 	case ui.HitRow:
-		s.hover = hit.Row
+		s.hover, s.hoverPane = hit.Row, hit.Pane
 	case ui.HitPlus:
 		s.hoverPlus = true
+	case ui.HitSearch:
+		s.hoverSearch = true
 	}
 }
 
@@ -120,32 +158,110 @@ func releaseTarget(p *press, m ui.Mouse, hit ui.Hit, dragTo, width int) (ui.Hit,
 	return hit, dragTo
 }
 
-// restoreFocus hands keyboard focus back to the user's pane: tmux's default
-// MouseDown binding selects the pane that was clicked.
-func (s *Sidebar) restoreFocus() bool {
-	if s.edit != nil {
-		return false
+// hitID is the tmux id of a row hit: the pane's for a pane row.
+func (s *Sidebar) hitID(h ui.Hit) string {
+	if h.Kind != ui.HitRow || h.Row < 0 || h.Row >= len(s.rows) {
+		return ""
 	}
-	me := s.snap.Pane(s.self)
+	r := s.rows[h.Row]
+	if h.Pane >= 0 && h.Pane < len(r.Panes) {
+		return r.Panes[h.Pane].ID
+	}
+	return r.ID
+}
+
+// me is the sidebar's own pane in the last snapshot.
+func (s *Sidebar) me() *Pane { return s.snap.Pane(s.self) }
+
+// selectSelf gives the sidebar pane tmux's focus.
+func (s *Sidebar) selectSelf() {
+	s.ownSelect = time.Now()
+	s.tm.Run("select-pane -t " + s.self)
+}
+
+// enterKbd starts keyboard mode: the overlay stays open, keys come here,
+// and a cursor shows. Only a click, prefix+e, prefix+, or prefix+. lead
+// here; tmux moving focus onto the sidebar by itself is bounced back.
+func (s *Sidebar) enterKbd() {
+	if !s.kbd {
+		s.kbd, s.kbdAt = true, time.Now()
+		s.curWin, s.curPane = "", ""
+		if a := s.snap.ActiveWindow(); a != nil {
+			s.curWin = a.ID
+		}
+	}
+	s.expanded = true
+	if me := s.me(); me == nil || !me.Active {
+		s.selectSelf()
+	}
+}
+
+// exitKbd ends keyboard mode; restore hands focus back to the pane that
+// had it. The overlay collapses unless pinned.
+func (s *Sidebar) exitKbd(restore bool) {
+	s.kbd, s.search, s.pendingG, s.editReturn = false, nil, false, false
+	s.edit, s.editWin, s.editPane = nil, "", ""
+	if restore {
+		s.restoreFocus()
+	}
+	if !s.pinned {
+		s.expanded = false
+		s.hover, s.hoverPane, s.hoverPlus, s.hoverSearch = -1, -1, false, false
+	}
+}
+
+// restoreFocus hands keyboard focus back to the user's pane.
+func (s *Sidebar) restoreFocus() bool {
+	me := s.me()
 	if me == nil {
 		return false
 	}
 	if t := s.focusTarget(me.Window); t != "" {
-		s.ctl.Run("select-pane -t " + t)
+		s.ownSelect = time.Now()
+		s.tm.Run("select-pane -t " + t)
 	}
 	return false
 }
 
-func (s *Sidebar) selectWindow(id string) {
-	me := s.snap.Pane(s.self)
+// selectHit switches to the window (and pane) of a row hit. leave hands
+// focus to that pane; otherwise the sidebar keeps it.
+func (s *Sidebar) selectHit(h ui.Hit, leave bool) {
+	if h.Kind != ui.HitRow || h.Row >= len(s.rows) {
+		return
+	}
+	win := s.rows[h.Row].ID
+	pane := ""
+	if h.IsPane() {
+		pane = s.rows[h.Row].Panes[h.Pane].ID
+	}
+	s.selectTarget(win, pane, leave)
+}
+
+func (s *Sidebar) selectTarget(win, pane string, leave bool) {
+	if pane == "" {
+		pane = s.focusTarget(win)
+	}
+	if pane != "" {
+		s.lastActive[win] = pane
+	}
+	me := s.me()
+	here := me != nil && me.Window == win
 	var cmds []string
-	if me != nil {
+	if !here && me != nil && !s.kbd {
+		// Leave the old window with its user pane current, not the sidebar.
 		if t := s.focusTarget(me.Window); t != "" {
 			cmds = append(cmds, "select-pane -t "+t)
 		}
 	}
-	cmds = append(cmds, "select-window -t "+id)
-	s.ctl.Run(cmds...)
+	cmds = append(cmds, "select-window -t "+win)
+	if pane != "" {
+		cmds = append(cmds, "select-pane -t "+pane)
+	}
+	if s.kbd && !leave && here {
+		cmds = append(cmds, "select-pane -t "+s.self)
+	}
+	s.ownSelect = time.Now()
+	s.tm.Run(cmds...)
 }
 
 func (s *Sidebar) activePath(win string) string {
@@ -173,7 +289,8 @@ func (s *Sidebar) newWindow(after string) {
 	} else {
 		cmd += " -t " + s.sid + ":"
 	}
-	if _, err := s.ctl.Run(cmd); err != nil {
+	s.ownSelect = time.Now()
+	if _, err := s.tm.Run(cmd); err != nil {
 		logf("new-window: %v", err)
 	}
 }
@@ -196,7 +313,7 @@ func (s *Sidebar) reorder(from, to int) {
 	if a := s.snap.ActiveWindow(); a != nil {
 		cmds = append(cmds, "select-window -t "+a.ID)
 	}
-	if _, err := s.ctl.Run(cmds...); err != nil {
+	if _, err := s.tm.Run(cmds...); err != nil {
 		logf("reorder: %v", err)
 	}
 }
@@ -210,6 +327,16 @@ func (s *Sidebar) busyWindow(win string) bool {
 	return false
 }
 
+// confirm asks on the first real client, then runs `msg <action> <id>`.
+func (s *Sidebar) confirm(prompt, action, id string) {
+	clients := s.snap.RealClients()
+	if len(clients) == 0 {
+		return
+	}
+	cmd := "run -b " + tmux.Quote(tmux.EscapeFormat(s.selfCmd("msg", s.sid, action, id)))
+	s.tm.Run("confirm-before -c " + tmux.Quote(clients[0].Name) + " -p " + tmux.Quote(tmux.EscapeFormat(prompt)) + " " + tmux.Quote(cmd))
+}
+
 // closeWindow kills win, asking first when something other than a shell
 // runs in it.
 func (s *Sidebar) closeWindow(win string) {
@@ -221,13 +348,7 @@ func (s *Sidebar) closeWindow(win string) {
 		s.killWindow(win)
 		return
 	}
-	clients := s.snap.RealClients()
-	if len(clients) == 0 {
-		return
-	}
-	prompt := fmt.Sprintf("Close window %d (%s)? (y/n)", w.Index, w.Name)
-	cmd := "run -b " + tmux.Quote(tmux.EscapeFormat(s.selfCmd("msg", s.sid, "kill", win)))
-	s.ctl.Run("confirm-before -c " + tmux.Quote(clients[0].Name) + " -p " + tmux.Quote(tmux.EscapeFormat(prompt)) + " " + tmux.Quote(cmd))
+	s.confirm(fmt.Sprintf("Close window %d (%s)? (y/n)", w.Index, w.Name), "kill", win)
 }
 
 func (s *Sidebar) killWindow(win string) {
@@ -235,33 +356,74 @@ func (s *Sidebar) killWindow(win string) {
 		s.killActiveWindow(win, -1)
 		return
 	}
-	s.ctl.Run("kill-window -t " + win)
+	s.tm.Run("kill-window -t " + win)
 }
 
-func (s *Sidebar) menu(row, x, y int) {
-	clients := s.snap.RealClients()
-	if len(clients) == 0 || row < 0 || row >= len(s.rows) {
+// closePane kills a user pane, asking first when it runs something other
+// than a shell. The window's last user pane closes the window.
+func (s *Sidebar) closePane(id string) {
+	p := s.snap.Pane(id)
+	if p == nil || p.Role != "" {
 		return
 	}
-	r := s.rows[row]
+	if !IsShell(p.Cmd) {
+		s.confirm(fmt.Sprintf("Close pane (%s)? (y/n)", PaneName(*p, nil, s.home)), "pkill", id)
+		return
+	}
+	s.killPane(id)
+}
+
+func (s *Sidebar) killPane(id string) {
+	p := s.snap.Pane(id)
+	if p == nil || p.Role != "" {
+		return
+	}
+	if len(s.snap.UserPanes(p.Window)) <= 1 {
+		s.killWindow(p.Window)
+		return
+	}
+	s.tm.Run("kill-pane -t " + id)
+}
+
+func (s *Sidebar) menu(h ui.Hit, x, y int) {
+	clients := s.snap.RealClients()
+	if len(clients) == 0 || h.Kind != ui.HitRow || h.Row < 0 || h.Row >= len(s.rows) {
+		return
+	}
+	r := s.rows[h.Row]
 	// Menu commands are format-expanded when the menu is built and again
 	// by run-shell, so the shell command is escaped twice.
 	esc2 := func(sh string) string { return tmux.EscapeFormat(tmux.EscapeFormat(sh)) }
-	act := func(a string) string {
-		return tmux.Quote("run -b " + tmux.Quote(esc2(s.selfCmd("msg", s.sid, a, r.ID))))
+	act := func(a, id string) string {
+		return tmux.Quote("run -b " + tmux.Quote(esc2(s.selfCmd("msg", s.sid, a, id))))
 	}
-	autoname := "set -wu -t " + r.ID + " @name_locked ; run -b " +
-		tmux.Quote(esc2(s.selfCmd("name", "--window", r.ID, "--force")+" >/dev/null 2>&1 || true"))
-	title := tmux.EscapeFormat(fmt.Sprintf(" %d %s ", r.Index, r.Name))
-	items := []string{
-		"Rename", "r", act("rename"),
-		"Close", "x", act("close"),
-		"", "", "",
-		"Move up", "u", act("up"),
-		"Move down", "d", act("down"),
-		"", "", "",
-		"New window here", "n", act("new"),
-		"Re-run auto-name", "a", tmux.Quote(autoname),
+	var title string
+	var items []string
+	if h.IsPane() {
+		p := r.Panes[h.Pane]
+		autoname := "set -pu -t " + p.ID + " @pane_name_locked ; set -pu -t " + p.ID + " @pane_name ; run -b " +
+			tmux.Quote(esc2(s.selfCmd("name", "--window", r.ID, "--claude-pane", p.ID, "--pane-only", "--force")+" >/dev/null 2>&1 || true"))
+		title = tmux.EscapeFormat(fmt.Sprintf(" %d · %s ", r.Index, p.Name))
+		items = []string{
+			"Rename pane", "r", act("prename", p.ID),
+			"Close pane", "x", act("pclose", p.ID),
+			"", "", "",
+			"Re-run auto-name", "a", tmux.Quote(autoname),
+		}
+	} else {
+		autoname := "set -wu -t " + r.ID + " @name_locked ; run -b " +
+			tmux.Quote(esc2(s.selfCmd("name", "--window", r.ID, "--force")+" >/dev/null 2>&1 || true"))
+		title = tmux.EscapeFormat(fmt.Sprintf(" %d %s ", r.Index, r.Name))
+		items = []string{
+			"Rename", "r", act("rename", r.ID),
+			"Close", "x", act("close", r.ID),
+			"", "", "",
+			"Move up", "u", act("up", r.ID),
+			"Move down", "d", act("down", r.ID),
+			"", "", "",
+			"New window here", "n", act("new", r.ID),
+			"Re-run auto-name", "a", tmux.Quote(autoname),
+		}
 	}
 	// Not opened from a mouse binding, so -M to take clicks, and -O so the
 	// release of the right button that opened it does not close it.
@@ -279,7 +441,7 @@ func (s *Sidebar) menu(row, x, y int) {
 		}
 		cmd = append(cmd, tmux.Quote(items[i]), tmux.Quote(items[i+1]), items[i+2])
 	}
-	if _, err := s.ctl.Run(strings.Join(cmd, " ")); err != nil {
+	if _, err := s.tm.Run(strings.Join(cmd, " ")); err != nil {
 		logf("menu: %v", err)
 	}
 }
@@ -295,20 +457,55 @@ func menuBottom(y, items, screen int) int {
 	return max(h-1, y)
 }
 
-// menuAction runs an action chosen from the menu or a confirm prompt.
-func (s *Sidebar) menuAction(action, win string) {
-	if s.snap.Window(win) == nil {
+// menuAction runs an action from the menu, a confirm prompt or a key
+// binding (`tmux-sidebar msg`). target is a window id, or a pane id for
+// the pane actions; it may be empty for focus.
+func (s *Sidebar) menuAction(action, target string) {
+	switch action {
+	case "focus":
+		s.enterKbd()
+		return
+	case "rename-window":
+		win := target
+		if s.snap.Window(win) == nil {
+			if a := s.snap.ActiveWindow(); a != nil {
+				win = a.ID
+			}
+		}
+		s.enterKbd()
+		s.startEditWindow(win, true)
+		return
+	case "rename-pane":
+		s.renamePaneKey(target)
+		return
+	case "prename", "pclose", "pkill":
+		if s.snap.Pane(target) == nil {
+			return
+		}
+		switch action {
+		case "prename":
+			s.enterKbd()
+			s.startEditPane(target, false)
+		case "pclose":
+			s.closePane(target)
+		case "pkill":
+			s.killPane(target)
+		}
+		return
+	}
+	if s.snap.Window(target) == nil {
 		return
 	}
 	switch action {
 	case "rename":
-		s.startEdit(win)
+		s.enterKbd()
+		s.startEditWindow(target, false)
 	case "close":
-		s.closeWindow(win)
+		s.closeWindow(target)
 	case "kill":
-		s.killWindow(win)
+		s.killWindow(target)
 	case "up", "down":
-		i := s.rowIndex(win)
+		i := s.rowIndex(target)
 		j := i - 1
 		if action == "down" {
 			j = i + 1
@@ -317,31 +514,105 @@ func (s *Sidebar) menuAction(action, win string) {
 			s.reorder(i, j)
 		}
 	case "new":
-		s.newWindow(win)
+		s.newWindow(target)
 	}
 }
 
-func (s *Sidebar) startEdit(win string) {
+// renamePaneKey is prefix+.: rename the current pane inline. A pane with
+// no row of its own (its window has one user pane) gets tmux's prompt.
+func (s *Sidebar) renamePaneKey(target string) {
+	p := s.snap.Pane(target)
+	if p == nil || p.Role != "" {
+		target = ""
+		if a := s.snap.ActiveWindow(); a != nil {
+			target = s.focusTarget(a.ID)
+		}
+		if p = s.snap.Pane(target); p == nil {
+			return
+		}
+	}
+	if len(s.snap.UserPanes(p.Window)) >= 2 {
+		s.enterKbd()
+		s.startEditPane(target, true)
+		return
+	}
+	clients := s.snap.RealClients()
+	if len(clients) == 0 {
+		return
+	}
+	cur := PaneName(*p, nil, s.home)
+	set := "set -p -t " + target + " @pane_name '%%' ; set -p -t " + target + " @pane_name_locked 1"
+	s.tm.Run("command-prompt -c " + tmux.Quote(clients[0].Name) + " -I " + tmux.Quote(tmux.EscapeFormat(cur)) +
+		" -p '(rename-pane)' " + tmux.Quote(set))
+}
+
+func (s *Sidebar) startEditHit(h ui.Hit, ret bool) {
+	if id := s.hitID(h); id != "" {
+		if h.IsPane() {
+			s.startEditPane(id, ret)
+		} else {
+			s.startEditWindow(id, ret)
+		}
+	}
+}
+
+// startEditWindow opens the inline editor on a window's name. ret: the
+// edit came from a key binding, so focus goes back once it ends.
+func (s *Sidebar) startEditWindow(win string, ret bool) {
 	i := s.rowIndex(win)
 	if i < 0 {
 		return
 	}
 	name := []rune(s.rows[i].Name)
-	s.edit = &ui.Edit{Row: i, Text: name, Cursor: len(name)}
-	s.editWin = win
+	s.edit = &ui.Edit{Row: i, Pane: -1, Text: name, Cursor: len(name)}
+	s.editWin, s.editPane, s.editReturn = win, "", ret
+	s.curWin, s.curPane = win, ""
+	s.search = nil
 	s.expanded = true
 	s.lastMouse = time.Now()
 	// Keys must come to this pane while editing.
-	s.ctl.Run("select-pane -t " + s.self)
+	if me := s.me(); me == nil || !me.Active {
+		s.selectSelf()
+	}
+}
+
+func (s *Sidebar) startEditPane(pane string, ret bool) {
+	p := s.snap.Pane(pane)
+	if p == nil {
+		return
+	}
+	i := s.rowIndex(p.Window)
+	name := []rune(PaneName(*p, s.byPane[pane], s.home))
+	if i >= 0 {
+		if j := paneIndex(s.rows[i], pane); j >= 0 {
+			name = []rune(s.rows[i].Panes[j].Name) // what the row shows
+		}
+	}
+	s.edit = &ui.Edit{Row: i, Pane: -1, Text: name, Cursor: len(name)}
+	s.editWin, s.editPane, s.editReturn = p.Window, pane, ret
+	s.curWin, s.curPane = p.Window, pane
+	s.search = nil
+	s.expanded = true
+	s.lastMouse = time.Now()
+	if me := s.me(); me == nil || !me.Active {
+		s.selectSelf()
+	}
 }
 
 func (s *Sidebar) endEdit(commit bool) {
-	e, win := s.edit, s.editWin
-	s.edit, s.editWin = nil, ""
+	e, win, pane, ret := s.edit, s.editWin, s.editPane, s.editReturn
+	s.edit, s.editWin, s.editPane, s.editReturn = nil, "", "", false
 	if commit && e != nil {
 		name := strings.TrimSpace(string(e.Text))
-		if name != "" {
-			s.ctl.Run(
+		switch {
+		case name == "":
+		case pane != "":
+			s.tm.Run(
+				"set -p -t "+pane+" @pane_name "+tmux.Quote(name),
+				"set -p -t "+pane+" @pane_name_locked 1",
+			)
+		default:
+			s.tm.Run(
 				"rename-window -t "+win+" -- "+tmux.Quote(tmux.EscapeFormat(name)),
 				"set -w -t "+win+" @name_locked 1",
 				"set -w -t "+win+" automatic-rename off",
@@ -349,20 +620,40 @@ func (s *Sidebar) endEdit(commit bool) {
 			)
 		}
 	}
-	s.restoreFocus()
-	s.lastMouse = time.Now()
-	if !s.pinned {
-		s.armCollapse()
+	if ret || !s.kbd {
+		s.exitKbd(true)
 	}
+	s.lastMouse = time.Now()
 }
 
 func (s *Sidebar) onKey(k ui.Key) bool {
-	e := s.edit
-	if e == nil {
-		// Focus landed here without an edit (keyboard pane switch): give
-		// it back.
+	switch k.Name {
+	case "focus-in":
+		if !s.kbd {
+			// A click explains it, and its press follows; otherwise tmux
+			// moved focus here by itself and gets it back after focusGrace.
+			s.focusInAt = time.Now()
+			time.AfterFunc(focusGrace, func() { signal1(s.focusC) })
+		}
+		return false
+	case "focus-out":
+		return true
+	}
+	if s.edit != nil {
+		return s.editKey(k)
+	}
+	if !s.kbd {
+		// Focus landed here without a click or key binding: give it back.
 		return s.restoreFocus()
 	}
+	if s.search != nil {
+		return s.searchKey(k)
+	}
+	return s.navKey(k)
+}
+
+func (s *Sidebar) editKey(k ui.Key) bool {
+	e := s.edit
 	switch k.Name {
 	case "enter":
 		s.endEdit(true)
@@ -410,4 +701,167 @@ func (s *Sidebar) onKey(k ui.Key) bool {
 		}
 	}
 	return false
+}
+
+// navKey is keyboard mode without a search or an edit.
+func (s *Sidebar) navKey(k ui.Key) bool {
+	g := s.pendingG
+	s.pendingG = false
+	r := rune(0)
+	if k.Name == "" {
+		r = k.Rune
+	}
+	switch {
+	case k.Name == "down" || k.Name == "ctrl-n" || r == 'j':
+		s.moveCursor(1)
+	case k.Name == "up" || k.Name == "ctrl-p" || r == 'k':
+		s.moveCursor(-1)
+	case r == 'g':
+		if g {
+			s.cursorEnd(false)
+		} else {
+			s.pendingG = true
+		}
+	case r == 'G':
+		s.cursorEnd(true)
+	case k.Name == "enter" || r == 'l':
+		s.jump()
+	case r == 'h':
+		if s.curPane != "" {
+			s.curPane = ""
+		}
+	case r == '/':
+		s.openSearch()
+	case r == 'r':
+		if h, ok := s.cursorHit(); ok {
+			s.startEditHit(h, false)
+		}
+	case r == 'x':
+		if h, ok := s.cursorHit(); ok {
+			if h.IsPane() {
+				s.closePane(s.hitID(h))
+			} else {
+				s.closeWindow(s.hitID(h))
+			}
+		}
+	case r == 'n':
+		s.exitKbd(false)
+		s.newWindow("")
+	case k.Name == "esc" || k.Name == "ctrl-c" || r == 'q':
+		s.exitKbd(true)
+	default:
+		return false
+	}
+	return true
+}
+
+func (s *Sidebar) openSearch() {
+	s.enterKbd()
+	s.search = &ui.Search{}
+	s.cursorEnd(false)
+}
+
+// searchKey edits the query; letters (j and k included) go into it, so
+// the arrows and Ctrl-n/Ctrl-p move among matches.
+func (s *Sidebar) searchKey(k ui.Key) bool {
+	q := s.search
+	switch k.Name {
+	case "esc", "ctrl-c":
+		s.search = nil
+		return true
+	case "enter":
+		if _, ok := s.cursorHit(); ok {
+			s.jump()
+		}
+		return true
+	case "down", "ctrl-n":
+		s.moveCursor(1)
+		return true
+	case "up", "ctrl-p":
+		s.moveCursor(-1)
+		return true
+	case "backspace":
+		if len(q.Query) > 0 {
+			q.Query = q.Query[:len(q.Query)-1]
+		}
+	case "ctrl-u":
+		q.Query = nil
+	case "ctrl-w":
+		t := strings.TrimRight(string(q.Query), " ")
+		if i := strings.LastIndexByte(t, ' '); i >= 0 {
+			q.Query = []rune(t[:i+1])
+		} else {
+			q.Query = nil
+		}
+	case "":
+		if k.Rune >= 0x20 && len(q.Query) < 64 {
+			q.Query = append(q.Query, k.Rune)
+		}
+	default:
+		return false
+	}
+	s.cursorEnd(false) // the first match
+	return true
+}
+
+// cursorHit is the cursor as a hit in the current rows.
+func (s *Sidebar) cursorHit() (ui.Hit, bool) {
+	v := s.view()
+	if v.Cursor == nil {
+		return ui.Hit{}, false
+	}
+	return ui.Hit{Kind: ui.HitRow, Row: v.Cursor.Row, Pane: v.Cursor.Pane}, true
+}
+
+func (s *Sidebar) setCursor(h ui.Hit) {
+	if h.Kind != ui.HitRow || h.Row < 0 || h.Row >= len(s.rows) {
+		return
+	}
+	s.curWin, s.curPane = s.rows[h.Row].ID, ""
+	if h.IsPane() {
+		s.curPane = s.rows[h.Row].Panes[h.Pane].ID
+	}
+}
+
+// moveCursor moves among the cursor stops on screen, stopping at the ends.
+func (s *Sidebar) moveCursor(d int) {
+	v := s.view()
+	nav := ui.Nav(v)
+	if len(nav) == 0 {
+		return
+	}
+	at := 0
+	for i, h := range nav {
+		if v.Cursor != nil && h.Row == v.Cursor.Row && h.Pane == v.Cursor.Pane {
+			at = i
+		}
+	}
+	at = min(max(at+d, 0), len(nav)-1)
+	s.setCursor(nav[at])
+}
+
+func (s *Sidebar) cursorEnd(bottom bool) {
+	nav := ui.Nav(s.view())
+	if len(nav) == 0 {
+		return
+	}
+	if bottom {
+		s.setCursor(nav[len(nav)-1])
+	} else {
+		s.setCursor(nav[0])
+	}
+}
+
+// jump goes to the cursor's window (and pane) and gives that pane focus.
+func (s *Sidebar) jump() {
+	h, ok := s.cursorHit()
+	if !ok {
+		return
+	}
+	win, pane := s.rows[h.Row].ID, ""
+	if h.IsPane() {
+		pane = s.rows[h.Row].Panes[h.Pane].ID
+	}
+	s.exitKbd(false)
+	s.selectTarget(win, pane, true)
 }

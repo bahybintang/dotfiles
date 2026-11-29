@@ -3,6 +3,7 @@ package ui
 // Catppuccin Mocha.
 const (
 	Rosewater = "f5e0dc"
+	Flamingo  = "f2cdcd"
 	Mauve     = "cba6f7"
 	Red       = "f38ba8"
 	Peach     = "fab387"

@@ -252,3 +252,35 @@ func TestTextNeverStartsWithDash(t *testing.T) {
 		}
 	}
 }
+
+// A Claude pane is named from its own prompt and folder, never from a
+// sibling's or from a pane that no longer runs Claude.
+func TestPaneInput(t *testing.T) {
+	panes := []PaneInfo{
+		{ID: "%1", Active: true, Cmd: "zsh", Path: "/h/a"},
+		{ID: "%2", Cmd: "claude", Path: "/h/api"},
+		{ID: "%3", Cmd: "zsh", Path: "/h/b"},
+		{ID: "%9", Sidebar: true, Cmd: "claude"},
+	}
+	prompts := map[string]PromptEntry{
+		"%2": {Text: "fix the login bug with token ghp_abcdefghijklmnopqrstuvwxyz0123456789"},
+		"%3": {Text: "stale prompt"},
+		"%9": {Text: "never"},
+	}
+	folder := func(p string) (string, string) { return p[len(p)-1:], p }
+	in := PaneInput(panes, "%2", prompts, folder)
+	if in.PromptPane != "%2" || in.Key != "/h/api" || len(in.Folders) != 1 || in.Folders[0] != "i" {
+		t.Errorf("%+v", in)
+	}
+	if strings.Contains(in.Prompt, "ghp_") || !strings.HasPrefix(in.Prompt, "fix the login bug") {
+		t.Errorf("prompt %q", in.Prompt)
+	}
+	for _, id := range []string{"%3", "%9", "%1", "%7"} {
+		if got := PaneInput(panes, id, prompts, folder); got.Prompt != "" {
+			t.Errorf("%s: %+v", id, got)
+		}
+	}
+	if PaneLabel("eks upgrade plan") != "claude: eks upgrade plan" {
+		t.Error("PaneLabel")
+	}
+}

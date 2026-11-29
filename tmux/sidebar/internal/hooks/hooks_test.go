@@ -1,6 +1,12 @@
 package hooks
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/notify"
+)
 
 func TestParseInput(t *testing.T) {
 	in, err := ParseInput([]byte(`{"session_id":"abc123","transcript_path":"/t.jsonl","cwd":"/w","permission_mode":"default","hook_event_name":"UserPromptSubmit","prompt":"Write a function"}`))
@@ -49,5 +55,88 @@ func TestShouldName(t *testing.T) {
 		if n != c.name || r != c.reset {
 			t.Errorf("ShouldName(%q,%q,%q,%v) = %v,%v want %v,%v", c.prompt, c.sid, c.named, c.have, n, r, c.name, c.reset)
 		}
+	}
+}
+
+func plan(event string, st State, in Input, cs []notify.Client) string {
+	return strings.Join(Plan(event, st, in, cs, time.Unix(1800000000, 0)), "\n")
+}
+
+func TestPlanPaneState(t *testing.T) {
+	st := State{Pane: "%5", Window: "@2", Session: "base", WindowName: "api"}
+	away := []notify.Client{{Name: "c", Flags: "focused", Window: "@1"}}
+	here := []notify.Client{{Name: "c", Flags: "focused", Window: "@2"}}
+	cases := []struct {
+		name, event string
+		st          State
+		in          Input
+		cs          []notify.Client
+		has, hasNot []string
+	}{
+		{"prompt starts running", "UserPromptSubmit", State{Pane: "%5", Window: "@2", Badge: "done", PaneBadge: "attention"}, Input{Prompt: "fix the  login\nbug | now"}, nil,
+			[]string{"set -wu -t @2 @badge", "set -p -t %5 @pane_status 'running'", "set -p -t %5 @pane_started_at '1800000000'",
+				"set -pu -t %5 @pane_attention", "set -pu -t %5 @pane_wait_reason", "set -pu -t %5 @pane_badge",
+				"set -p -t %5 @pane_prompt 'fix the login bug now'", "set -p -t %5 @pane_prompt_source 'user'"}, nil},
+		{"injected prompt not stored", "UserPromptSubmit", st, Input{Prompt: "<task-notification>done</task-notification>"}, nil,
+			[]string{"set -p -t %5 @pane_status 'running'"}, []string{"@pane_prompt '"}},
+		{"slash command keeps the prompt", "UserPromptSubmit", st, Input{Prompt: "/model haiku"}, nil, nil, []string{"@pane_prompt"}},
+		{"clear drops the prompt", "UserPromptSubmit", st, Input{Prompt: "/clear"}, nil, []string{"set -pu -t %5 @pane_prompt"}, nil},
+		{"secrets are redacted", "UserPromptSubmit", st, Input{Prompt: "use token ghp_abcdefghijklmnopqrstuvwxyz0123456789"}, nil, nil, []string{"ghp_abcdefghijklmnopqrstuvwxyz0123456789"}},
+		{"permission prompt waits", "Notification", st, Input{NotificationType: "permission_prompt"}, away,
+			[]string{"set -p -t %5 @pane_status 'waiting'", "set -p -t %5 @pane_attention '1'", "set -p -t %5 @pane_wait_reason 'permission_prompt'",
+				"set -w -t @2 @badge attention", "set -p -t %5 @pane_badge 'attention'"}, nil},
+		{"watched pane gets no badge", "Notification", State{Pane: "%5", Window: "@2", PaneActive: true}, Input{NotificationType: "permission_prompt"}, here,
+			[]string{"set -p -t %5 @pane_status 'waiting'"}, []string{"@badge attention", "@pane_badge"}},
+		{"other pane of a watched window gets one", "Notification", st, Input{NotificationType: "elicitation_dialog"}, here,
+			[]string{"set -p -t %5 @pane_badge 'attention'"}, []string{"@badge attention"}},
+		{"stop goes idle and keeps the reply", "Stop", st, Input{LastAssistantMessage: "All tests pass."}, away,
+			[]string{"set -p -t %5 @pane_status 'idle'", "set -pu -t %5 @pane_started_at", "set -p -t %5 @pane_prompt 'All tests pass.'",
+				"set -p -t %5 @pane_prompt_source 'response'", "set -w -t @2 @badge done", "set -p -t %5 @pane_badge 'done'"}, nil},
+		{"stop keeps an attention badge", "Stop", State{Pane: "%5", Window: "@2", Badge: "attention", PaneBadge: "attention"}, Input{}, away,
+			nil, []string{"@badge done", "@pane_badge done"}},
+		{"tool use after a wait runs again", "PostToolUse", State{Pane: "%5", Window: "@2", Status: "waiting", Badge: "attention", PaneBadge: "attention"}, Input{}, nil,
+			[]string{"set -p -t %5 @pane_status 'running'", "set -pu -t %5 @pane_attention", "set -pu -t %5 @pane_wait_reason",
+				"set -p -t %5 @pane_started_at '1800000000'", "set -wu -t @2 @badge", "set -pu -t %5 @pane_badge"}, nil},
+		{"tool use while running writes nothing", "PostToolUse", State{Pane: "%5", Window: "@2", Status: "running", StartedAt: "1"}, Input{}, nil, nil, []string{"set"}},
+		{"failure", "StopFailure", st, Input{ErrorType: "rate_limit"}, away,
+			[]string{"set -p -t %5 @pane_status 'error'", "set -p -t %5 @pane_wait_reason 'rate_limit'", "set -pu -t %5 @pane_started_at"}, nil},
+		{"session start resets", "SessionStart", State{Pane: "%5"}, Input{Source: "resume"}, nil,
+			[]string{"set -p -t %5 @pane_status 'idle'", "set -pu -t %5 @pane_prompt", "set -pu -t %5 @pane_started_at", "set -pu -t %5 @pane_badge"}, nil},
+		{"session end tears down", "SessionEnd", State{Pane: "%5"}, Input{}, nil,
+			[]string{"set -pu -t %5 @pane_status", "set -pu -t %5 @pane_prompt_source", "if -F -t %5 '#{@pane_name_locked}' '' 'set -pu -t %5 @pane_name'"}, []string{"@pane_name_locked\n"}},
+	}
+	for _, c := range cases {
+		got := plan(c.event, c.st, c.in, c.cs)
+		lines := map[string]bool{}
+		for _, l := range strings.Split(got, "\n") {
+			lines[l] = true
+		}
+		for _, h := range c.has {
+			if !lines[h] {
+				t.Errorf("%s: missing %q in\n%s", c.name, h, got)
+			}
+		}
+		for _, h := range c.hasNot {
+			if strings.Contains(got, h) {
+				t.Errorf("%s: unexpected %q in\n%s", c.name, h, got)
+			}
+		}
+	}
+	if NeedsAttention(Input{NotificationType: "idle_prompt"}) || NeedsAttention(Input{NotificationType: "auth_success"}) || !NeedsAttention(Input{NotificationType: "permission_prompt"}) {
+		t.Error("meta notifications")
+	}
+}
+
+func TestStateAndInputParsing(t *testing.T) {
+	st, ok := parseState("@2\tbase\tdone\t123\tattention\t1\twaiting\t1700\tname\twith tab", "%5")
+	if !ok || st.Window != "@2" || st.PanePid != 123 || st.PaneBadge != "attention" || !st.PaneActive || st.Status != "waiting" || st.StartedAt != "1700" || st.WindowName != "name\twith tab" {
+		t.Errorf("%+v %v", st, ok)
+	}
+	in, err := ParseInput([]byte(`{"hook_event_name":"StopFailure","error":{"code":1},"error_type":"overloaded","last_assistant_message":"x"}`))
+	if err != nil || in.ErrorType != "overloaded" || in.Error != "" || in.LastAssistantMessage != "x" {
+		t.Errorf("%+v %v", in, err)
+	}
+	if p := Preview(strings.Repeat("a ", 300)); len([]rune(p)) != maxPreview+1 || !strings.HasSuffix(p, "…") {
+		t.Errorf("preview %d", len([]rune(p)))
 	}
 }

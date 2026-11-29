@@ -25,7 +25,10 @@ type Mouse struct {
 // Key is a keypress. Name is set for special keys, else Rune.
 type Key struct {
 	Rune rune
-	Name string // enter esc backspace delete left right home end ctrl-a ctrl-e ctrl-u ctrl-w ctrl-c tab
+	// enter esc backspace delete left right up down home end tab
+	// ctrl-a ctrl-c ctrl-e ctrl-n ctrl-p ctrl-u ctrl-w; focus-in and
+	// focus-out are DECSET 1004 reports, not keys.
+	Name string
 }
 
 // Input is a Mouse or a Key.
@@ -60,6 +63,7 @@ func Parse(b []byte) (evs []Input, rest []byte) {
 			}
 			seq := b[2:j]
 			final := b[j]
+			b0 := b[1]
 			b = b[j+1:]
 			if len(seq) > 0 && seq[0] == '<' && (final == 'M' || final == 'm') {
 				if m, ok := parseSGR(seq[1:], final == 'M'); ok {
@@ -69,6 +73,18 @@ func Parse(b []byte) (evs []Input, rest []byte) {
 			}
 			name := ""
 			switch final {
+			case 'A':
+				name = "up"
+			case 'B':
+				name = "down"
+			case 'I':
+				if len(seq) == 0 && b0 == '[' {
+					name = "focus-in"
+				}
+			case 'O':
+				if len(seq) == 0 && b0 == '[' {
+					name = "focus-out"
+				}
 			case 'C':
 				name = "right"
 			case 'D':
@@ -107,7 +123,7 @@ func Parse(b []byte) (evs []Input, rest []byte) {
 			continue
 		}
 		if c < 0x20 {
-			names := map[byte]string{1: "ctrl-a", 3: "ctrl-c", 5: "ctrl-e", 21: "ctrl-u", 23: "ctrl-w", 2: "left", 6: "right"}
+			names := map[byte]string{1: "ctrl-a", 3: "ctrl-c", 5: "ctrl-e", 14: "ctrl-n", 16: "ctrl-p", 21: "ctrl-u", 23: "ctrl-w", 2: "left", 6: "right"}
 			if n, ok := names[c]; ok {
 				evs = append(evs, Input{Key: &Key{Name: n}})
 			}

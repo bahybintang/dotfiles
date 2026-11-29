@@ -143,6 +143,31 @@ func Gather(panes []PaneInfo, logs map[string][]LogEntry, prompts map[string]Pro
 	return in
 }
 
+// PaneInput is the input to name one Claude pane from: its own prompt and
+// folder. Empty when the pane has no current prompt.
+func PaneInput(panes []PaneInfo, pane string, prompts map[string]PromptEntry, folder func(string) (string, string)) Input {
+	for _, p := range panes {
+		if p.ID != pane || p.Sidebar || !p.RunsClaude() {
+			continue
+		}
+		pr, ok := prompts[p.ID]
+		if !ok {
+			break
+		}
+		in := Input{Prompt: Redact(strings.TrimSpace(pr.Text)), PromptPane: p.ID}
+		if in.Prompt == "" {
+			return Input{}
+		}
+		l, key := folder(p.Path)
+		if l != "" {
+			in.Folders = []string{l}
+		}
+		in.Key = key
+		return in
+	}
+	return Input{}
+}
+
 func without(xs []string, x string) []string {
 	var out []string
 	for _, v := range xs {

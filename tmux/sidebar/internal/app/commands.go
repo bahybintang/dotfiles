@@ -191,7 +191,9 @@ func Refresh(args []string) int {
 	return 0
 }
 
-// TogglePin is `tmux-sidebar toggle-pin`, for the current client's session.
+// TogglePin is `tmux-sidebar toggle-pin` (prefix+W): collapse or expand the
+// sidebar of the current client's session; the others follow the global
+// option on their next reload.
 func TogglePin(args []string) int {
 	if !needServer() {
 		return 1
@@ -207,16 +209,22 @@ func TogglePin(args []string) int {
 	return 0
 }
 
-// Msg is the internal `tmux-sidebar msg <session-id> <action> <window-id>`
-// used by menu items and confirm prompts.
+// Msg is `tmux-sidebar msg <session-id> <action> [target]`: menu items,
+// confirm prompts and the key bindings (focus, rename-window @w,
+// rename-pane %p). It fails when no sidebar runs in the session, so a
+// binding can fall back to tmux's own prompt.
 func Msg(args []string) int {
 	if !needServer() {
 		return 1
 	}
-	if len(args) < 3 {
+	if len(args) < 2 || strings.ContainsAny(strings.Join(args, ""), " \t\n") {
 		return 2
 	}
-	if ipc.Send(ipc.Path(serverKey(), args[0]), "msg "+args[1]+" "+args[2]) != nil {
+	m := "msg " + args[1]
+	if len(args) >= 3 {
+		m += " " + args[2]
+	}
+	if ipc.Send(ipc.Path(serverKey(), args[0]), m) != nil {
 		return 1
 	}
 	return 0

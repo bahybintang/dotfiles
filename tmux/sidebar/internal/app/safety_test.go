@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/tmux"
-	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/ui"
 )
 
 // A pane line split by a newline in its path, or cut short by a control
@@ -50,7 +49,7 @@ func TestParseSnapshotRejectsWindowWithoutPanes(t *testing.T) {
 	if _, err := ParseSnapshot(w, keep, c); err == nil || !strings.Contains(err.Error(), "@3 has no panes") {
 		t.Errorf("window with zero panes: err %v", err)
 	}
-	orphan := append(append([]string{}, p...), "@7\t%70\t0\t\t0\t0\t0\t10\t10\t1\t0\tzsh\t/\t.")
+	orphan := append(append([]string{}, p...), "@7\t%70\t0\t\t0\t0\t0\t10\t10\t1\t0\tzsh\t/"+noState+"\t.")
 	if _, err := ParseSnapshot(w, orphan, c); err == nil {
 		t.Error("pane in an unlisted window accepted")
 	}
@@ -76,21 +75,28 @@ func TestKillIfOnlyRoles(t *testing.T) {
 }
 
 func TestAttentionClearsOnBusyTransition(t *testing.T) {
-	rows := []ui.Row{
-		{ID: "@1", Badge: "attention", Dot: ui.DotBusy},     // turned busy: clear
-		{ID: "@2", Badge: "attention", Dot: ui.DotBusy},     // was already busy (prompt): keep
-		{ID: "@3", Badge: "attention", Dot: ui.DotNeedsYou}, // still waiting: keep
-		{ID: "@4", Badge: "done", Dot: ui.DotBusy},          // not "!": keep
+	snap := Snapshot{
+		Windows: []Window{{ID: "@1", Badge: "attention"}, {ID: "@2", Badge: "attention"}, {ID: "@3", Badge: "attention"}, {ID: "@4", Badge: "done"}},
+		Panes: []Pane{
+			{Window: "@1", ID: "%1", Badge: "attention"}, // turned busy: clear
+			{Window: "@2", ID: "%2", Badge: "attention"}, // was already busy (prompt): keep
+			{Window: "@3", ID: "%3", Badge: "attention"}, // still waiting: keep
+			{Window: "@4", ID: "%4", Badge: "done"},      // not "!": keep
+		},
 	}
-	got := AttentionToClear(rows, map[string]bool{"@2": true})
-	if len(got) != 1 || got[0] != "@1" {
-		t.Errorf("cleared %v, want [@1]", got)
+	busyP := map[string]bool{"%1": true, "%2": true, "%4": true}
+	busyW := BusyWindows(snap, busyP)
+	if len(busyW) != 3 || busyW["@3"] {
+		t.Errorf("busy %v", busyW)
 	}
-	if AttentionToClear(rows, nil) != nil {
+	if got := AttentionToClear(snap, busyW, map[string]bool{"@2": true}); len(got) != 1 || got[0] != "@1" {
+		t.Errorf("windows cleared %v, want [@1]", got)
+	}
+	if got := PaneAttentionToClear(snap, busyP, map[string]bool{"%2": true}); len(got) != 1 || got[0] != "%1" {
+		t.Errorf("panes cleared %v, want [%%1]", got)
+	}
+	if AttentionToClear(snap, busyW, nil) != nil || PaneAttentionToClear(snap, busyP, nil) != nil {
 		t.Error("first build must not clear")
-	}
-	if b := BusyWindows(rows); len(b) != 3 || b["@3"] {
-		t.Errorf("busy %v", b)
 	}
 }
 

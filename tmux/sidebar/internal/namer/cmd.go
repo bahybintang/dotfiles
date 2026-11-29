@@ -17,7 +17,7 @@ import (
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/tmux"
 )
 
-const usage = "usage: tmux-sidebar name (--window @N | --pane %N) [--force] [--auto] [--print]"
+const usage = "usage: tmux-sidebar name (--window @N | --pane %N) [--claude-pane %N [--pane-only]] [--force] [--auto] [--print]"
 
 // Main is `tmux-sidebar name`. It runs in the foreground; callers (Claude
 // hooks, the zsh logger, the sidebar menu) start it in the background.
@@ -26,9 +26,12 @@ const usage = "usage: tmux-sidebar name (--window @N | --pane %N) [--force] [--a
 //	--auto   shell trigger: skip Claude windows and windows already named
 //	         by a model for the same repo/folder
 //	--print  print the name and the providers tried; change nothing
+//	--claude-pane %N  also name that pane ("claude: <task>", @pane_name)
+//	         from its own prompt, unless @pane_name_locked
+//	--pane-only  with --claude-pane: leave the window's name alone
 func Main(args []string) int {
-	var win, pane string
-	var force, auto, print bool
+	var win, pane, cpane string
+	var force, auto, print, paneOnly bool
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--window", "--pane":
@@ -42,6 +45,15 @@ func Main(args []string) int {
 				pane = args[i+1]
 			}
 			i++
+		case "--claude-pane":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, usage)
+				return 2
+			}
+			cpane = args[i+1]
+			i++
+		case "--pane-only":
+			paneOnly = true
 		case "--force":
 			force = true
 		case "--auto":
@@ -74,7 +86,7 @@ func Main(args []string) int {
 	defer unlock()
 
 	out, err := tmux.Run("display-message", "-p", "-t", win, "#{@name_locked}\t#{@name_key}\t#{@name_fallback}\t#{@name_input}",
-		";", "list-panes", "-t", win, "-F", "#{pane_id}\t#{pane_active}\t#{@tmux_sidebar}\t#{pane_pid}\t#{pane_current_command}\t#{pane_current_path}",
+		";", "list-panes", "-t", win, "-F", "#{pane_id}\t#{pane_active}\t#{@tmux_sidebar}\t#{pane_pid}\t#{@pane_name_locked}\t#{pane_current_command}\t#{pane_current_path}",
 		";", "list-panes", "-a", "-F", "live\t#{pane_id}")
 	if err != nil {
 		logf("%s: %v", win, err)
@@ -89,22 +101,24 @@ func Main(args []string) int {
 		opt = append(opt, "")
 	}
 	locked, nameKey, fallback, lastInput := opt[0] == "1", opt[1], opt[2] == "1", opt[3]
-	if locked && !force && !print {
+	if locked && !force && !print && cpane == "" {
 		return 0
 	}
 	var panes []PaneInfo
+	paneLocked := map[string]bool{}
 	live := map[string]bool{}
 	for _, l := range lines[1:] {
 		if id, ok := strings.CutPrefix(l, "live\t"); ok {
 			live[id] = true
 			continue
 		}
-		f := strings.SplitN(l, "\t", 6)
-		if len(f) != 6 {
+		f := strings.SplitN(l, "\t", 7)
+		if len(f) != 7 {
 			continue
 		}
 		pid, _ := strconv.Atoi(f[3])
-		panes = append(panes, PaneInfo{ID: f[0], Active: f[1] == "1", Sidebar: f[2] == "1", Pid: pid, Cmd: f[4], Path: f[5]})
+		paneLocked[f[0]] = f[4] == "1"
+		panes = append(panes, PaneInfo{ID: f[0], Active: f[1] == "1", Sidebar: f[2] == "1", Pid: pid, Cmd: f[5], Path: f[6]})
 	}
 	if len(panes) > 0 && live[panes[0].ID] {
 		CleanStale(socket, live)
@@ -131,22 +145,46 @@ func Main(args []string) int {
 	home, _ := os.UserHomeDir()
 	in := Gather(panes, logs, prompts, func(p string) (string, string) { return Folder(p, home) })
 	in.ClaudeName = claudeName
+	ids := LoadProviders(ConfigPath())
+	// The pane named "claude: <task>" from its own prompt. When the window
+	// is named from that same prompt below, one model call serves both.
+	var pin Input
+	if cpane != "" && !paneLocked[cpane] {
+		pin = PaneInput(panes, cpane, prompts, func(p string) (string, string) { return Folder(p, home) })
+	}
+	nameWindow := !(locked && !force) && !paneOnly
 	if auto && !force {
 		if hasClaude {
-			return 0 // Claude windows are named from the prompt, by the hook
+			nameWindow = false // Claude windows are named from the prompt, by the hook
 		}
 		if nameKey != "" && nameKey == in.Key && !fallback {
-			return 0 // named by a model already, and the folder has not changed
+			nameWindow = false // named by a model already, and the folder has not changed
 		}
 	}
-	if in.Empty() {
+	hash := inputHash(in)
+	if in.Empty() || (waited && hash == lastInput && !force && !print) {
+		nameWindow = false // nothing to name from, or the run we waited for used this input
+	}
+	if nameWindow && !force && !print && hash == lastInput && !fallback && pin.Prompt != "" && in.PromptPane != cpane {
+		nameWindow = false // the window's own input is unchanged: only the pane is new
+	}
+	if pin.Prompt != "" && (!nameWindow || in.PromptPane != cpane) && !print {
+		res, tried := Chain(context.Background(), ids, pin,
+			func(id string) *Backoff { return &Backoff{Path: filepath.Join(ipc.Dir(), "backoff-"+id)} },
+			time.Now)
+		for _, a := range tried {
+			logf("%s: %s skipped: %v", cpane, a.Provider, a.Err)
+		}
+		if res.Name != "" && !res.Fallback {
+			logf("%s: %q by %s", cpane, res.Name, res.Provider)
+			applyPane(cpane, res.Name)
+			markNamed(socket, panes, cpane, prompts)
+			ipc.Broadcast(ipc.ServerKey(socket), "refresh "+win)
+		}
+	}
+	if !nameWindow && !print {
 		return 0
 	}
-	hash := inputHash(in)
-	if waited && hash == lastInput && !force && !print {
-		return 0 // the run we waited for named from this same input
-	}
-	ids := LoadProviders(ConfigPath())
 	start := time.Now()
 	res, tried := Chain(context.Background(), ids, in,
 		func(id string) *Backoff { return &Backoff{Path: filepath.Join(ipc.Dir(), "backoff-"+id)} },
@@ -172,10 +210,9 @@ func Main(args []string) int {
 	if !res.Fallback && in.PromptPane != "" {
 		// Only a model name ends naming for this session; after a fallback
 		// the next prompt tries again.
-		for _, p := range panes {
-			if p.ID == in.PromptPane {
-				WriteFile(NamedFile(socket, p.ID), Record{Pid: p.Pid, Session: prompts[p.ID].Session}.Encode())
-			}
+		markNamed(socket, panes, in.PromptPane, prompts)
+		if in.PromptPane == cpane && pin.Prompt != "" {
+			applyPane(cpane, res.Name)
 		}
 	}
 	ipc.Broadcast(ipc.ServerKey(socket), "refresh "+win)
@@ -202,6 +239,24 @@ func apply(win string, res Result, key, hash string, force bool) {
 		return
 	}
 	tmux.Run("if-shell", "-F", "1", input, ";", "if-shell", "-F", "-t", win, "#{@name_locked}", "", joinTmux(cmds))
+}
+
+// applyPane sets a pane's name unless someone locked it meanwhile.
+func applyPane(pane, name string) {
+	tmux.Run("if-shell", "-F", "-t", pane, "#{@pane_name_locked}", "",
+		"set -p -t "+pane+" @pane_name "+tmux.Quote(PaneLabel(name)))
+}
+
+// PaneLabel is a Claude pane's name for a task name.
+func PaneLabel(task string) string { return "claude: " + task }
+
+// markNamed records that a model named pane's Claude session.
+func markNamed(socket string, panes []PaneInfo, pane string, prompts map[string]PromptEntry) {
+	for _, p := range panes {
+		if p.ID == pane {
+			WriteFile(NamedFile(socket, p.ID), Record{Pid: p.Pid, Session: prompts[p.ID].Session}.Encode())
+		}
+	}
 }
 
 // joinTmux joins commands into one tmux command string.

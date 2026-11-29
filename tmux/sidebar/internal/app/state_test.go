@@ -16,12 +16,12 @@ func snapshotLines() (w, p, c []string) {
 			"@3\t3\t0\t0\t100\t30\t0\t\t\t\tlogs\t.",
 		},
 		[]string{
-			"@1\t%1\t0\tspacer\t0\t0\t0\t3\t30\t0\t0\tzsh\t/\t.",
-			"@1\t%2\t1\t\t0\t4\t0\t96\t30\t100\t0\tclaude\t/home/u/dotfiles\t.",
-			"@1\t%9\t0\tsidebar\t1\t0\t0\t3\t30\t900\t0\ttmux-sidebar\t/\t.",
-			"@2\t%3\t0\t\t0\t4\t0\t48\t30\t200\t0\tzsh\t/tmp\t.",
-			"@2\t%4\t1\t\t0\t53\t0\t47\t30\t300\t0\tzsh\t/home/u\t.",
-			"@3\t%5\t1\t\t0\t4\t0\t96\t30\t400\t0\ttail\t/var/log\t.",
+			"@1\t%1\t0\tspacer\t0\t0\t0\t3\t30\t0\t0\tzsh\t/" + noState + "\t.",
+			"@1\t%2\t1\t\t0\t4\t0\t96\t30\t100\t0\tclaude\t/home/u/dotfiles" + noState + "\t.",
+			"@1\t%9\t0\tsidebar\t1\t0\t0\t3\t30\t900\t0\ttmux-sidebar\t/" + noState + "\t.",
+			"@2\t%3\t0\t\t0\t4\t0\t48\t30\t200\t0\tzsh\t/tmp" + noState + "\t.",
+			"@2\t%4\t1\t\t0\t53\t0\t47\t30\t300\t0\tzsh\t/home/u" + noState + "\t.",
+			"@3\t%5\t1\t\t0\t4\t0\t96\t30\t400\t0\ttail\t/var/log" + noState + "\t.",
 		},
 		[]string{"/dev/ttys1\t0\tattached,focused,UTF-8\t.", "client-1\t1\tattached,control-mode\t."}
 }
@@ -67,24 +67,111 @@ func TestClaudeByPaneVerifiesProcess(t *testing.T) {
 	}
 }
 
+// noState is a pane record's hook-owned fields, all empty: name, badge,
+// status, attention, wait reason, prompt, prompt source, started at.
+const noState = "\t\t\t\t\t\t\t\t"
+
 func TestBuildRows(t *testing.T) {
 	s := snapshot()
 	m := map[string][]claude.Session{
-		"%2": {{Status: "busy"}},
+		"%2": {{Status: "busy", Name: "fix login"}},
 		"%5": {{Status: "idle"}},
 	}
 	rows := BuildRows(s, m, map[string]string{"@2": "%3"}, "/home/u")
 	if len(rows) != 3 {
 		t.Fatal(len(rows))
 	}
-	if rows[0].Dot != ui.DotBusy || !rows[0].Active {
-		t.Errorf("row 1 %+v", rows[0])
+	// @1: one user pane, a busy Claude (the registry says so, no hook yet).
+	if r := rows[0]; r.Status != ui.StatusBusy || !r.Active || len(r.Panes) != 1 || r.Panes[0].Label != "claude" || !r.Panes[0].Claude {
+		t.Errorf("row 1 %+v", r)
 	}
-	if rows[1].Dot != ui.DotShell || rows[1].Folder != "/tmp" || rows[1].Branch != "" || rows[1].Badge != "done" || !rows[1].Fallback {
-		t.Errorf("row 2 %+v (last-active pane should win over the active one)", rows[1])
+	// @2: two shells; the last-active pane wins over tmux's active one;
+	// the window's "done" badge belongs to no pane's Claude, so the
+	// current pane carries it.
+	r := rows[1]
+	if len(r.Panes) != 2 || !r.Panes[0].Active || r.Panes[1].Active || r.Badge != "done" || !r.Fallback {
+		t.Errorf("row 2 %+v", r)
 	}
-	if rows[2].Dot != ui.DotNeedsYou || rows[2].Folder != "/var/log" {
-		t.Errorf("row 3 %+v", rows[2])
+	if r.Panes[0].Name != "zsh · tmp" || r.Panes[0].Folder != "/tmp" || r.Panes[1].Name != "zsh · ~" {
+		t.Errorf("row 2 panes %+v", r.Panes)
+	}
+	if r.Panes[0].Status != ui.StatusNone {
+		t.Errorf("a shell has no Claude status: %v", r.Panes[0].Status)
+	}
+	if r := rows[2]; r.Status != ui.StatusIdle || r.Panes[0].Label != "claude" || r.Panes[0].Folder != "/var/log" {
+		t.Errorf("row 3 %+v", r)
+	}
+}
+
+func TestPaneStatusPrecedence(t *testing.T) {
+	idle := []claude.Session{{Status: "idle"}}
+	busy := []claude.Session{{Status: "busy"}}
+	cases := []struct {
+		name  string
+		p     Pane
+		badge string
+		cs    []claude.Session
+		want  ui.Status
+	}{
+		{"no claude: leftovers ignored", Pane{State: "running", Attention: true}, "done", nil, ui.StatusNone},
+		{"error first", Pane{State: "error", Attention: true}, "attention", busy, ui.StatusError},
+		{"attention flag", Pane{State: "running", Attention: true}, "", busy, ui.StatusWait},
+		{"waiting", Pane{State: "waiting"}, "", idle, ui.StatusWait},
+		{"attention badge (older hook)", Pane{}, "attention", busy, ui.StatusWait},
+		{"registry busy", Pane{State: "idle"}, "", busy, ui.StatusBusy},
+		{"hook running, registry unknown", Pane{State: "running"}, "", []claude.Session{{}}, ui.StatusBusy},
+		{"hook running, registry idle (Esc interrupt)", Pane{State: "running"}, "", idle, ui.StatusIdle},
+		{"done", Pane{State: "idle"}, "done", idle, ui.StatusDone},
+		{"busy outranks done", Pane{State: "running"}, "done", busy, ui.StatusBusy},
+		{"idle", Pane{}, "", idle, ui.StatusIdle},
+	}
+	for _, c := range cases {
+		if got := PaneStatus(c.p, c.badge, c.cs); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestPaneStateParsed(t *testing.T) {
+	w, p, c := snapshotLines()
+	p[1] = "@1\t%2\t1\t\t0\t4\t0\t96\t30\t100\t0\tclaude\t/home/u/dotfiles\tclaude: login\tdone\twaiting\t1\tpermission_prompt\tfix the login\tuser\t1800000000\t."
+	s, err := ParseSnapshot(w, p, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := *s.Pane("%2")
+	if got.Name != "claude: login" || got.Badge != "done" || got.State != "waiting" || !got.Attention || got.Reason != "permission_prompt" ||
+		got.Prompt != "fix the login" || got.Response || got.Started != 1800000000 {
+		t.Errorf("%+v", got)
+	}
+	rows := BuildRows(s, map[string][]claude.Session{"%2": {{Status: "busy"}}}, nil, "/home/u")
+	pr := rows[0].Panes[0]
+	if pr.Status != ui.StatusWait || pr.Reason != "permission_prompt" || pr.Prompt != "fix the login" || pr.Started != 1800000000 || pr.Name != "claude: login" {
+		t.Errorf("row %+v", pr)
+	}
+	// Without a live Claude the hook state is not shown.
+	rows = BuildRows(s, nil, nil, "/home/u")
+	if pr := rows[0].Panes[0]; pr.Prompt != "" || pr.Started != 0 || pr.Status != ui.StatusNone {
+		t.Errorf("stale state shown %+v", pr)
+	}
+}
+
+func TestPaneName(t *testing.T) {
+	cases := []struct {
+		p    Pane
+		cs   []claude.Session
+		want string
+	}{
+		{Pane{Name: "editor", Cmd: "nvim", Path: "/h/x"}, nil, "editor"},
+		{Pane{Cmd: "nvim", Path: "/h/dotfiles"}, nil, "nvim · dotfiles"},
+		{Pane{Cmd: "-zsh", Path: "/h"}, nil, "zsh · ~"},
+		{Pane{Cmd: "2.1.0", Path: "/h/api"}, []claude.Session{{Name: "fix bug"}}, "claude: fix bug"},
+		{Pane{Cmd: "2.1.0", Path: "/h/api"}, []claude.Session{{}}, "claude · api"},
+	}
+	for _, c := range cases {
+		if got := PaneName(c.p, c.cs, "/h"); got != c.want {
+			t.Errorf("PaneName(%+v) = %q, want %q", c.p, got, c.want)
+		}
 	}
 }
 
