@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -64,21 +65,40 @@ type Snapshot struct {
 	Clients []Client
 }
 
+// Snapshot formats. Every record ends in a "." field, and every free-text
+// field has its control characters replaced, so a newline or tab in a
+// path or name cannot split or shift a record (a split record once made a
+// window look empty, and reconcile killed it). A path holding a control
+// character is reported empty rather than mangled: it is used as a cwd.
+// "#:" is an escaped ':' inside a format modifier.
 const (
-	windowFormat = "#{window_id}\t#{window_index}\t#{window_active}\t#{window_last_flag}\t#{window_width}\t#{window_height}\t#{window_zoomed_flag}\t#{@badge}\t#{@name_fallback}\t#{@name_locked}\t#{window_name}"
-	paneFormat   = "#{window_id}\t#{pane_id}\t#{pane_active}\t#{@tmux_sidebar_role}\t#{pane_floating_flag}\t#{pane_left}\t#{pane_top}\t#{pane_width}\t#{pane_height}\t#{pane_pid}\t#{pane_dead}\t#{pane_current_command}\t#{pane_current_path}"
-	clientFormat = "#{client_name}\t#{client_control_mode}\t#{client_flags}"
+	clean        = "s/[[#:cntrl#:]]/ /:"
+	cleanPath    = "#{?#{==:#{s/[[#:cntrl#:]]//:pane_current_path},#{pane_current_path}},#{pane_current_path},}"
+	windowFormat = "#{window_id}\t#{window_index}\t#{window_active}\t#{window_last_flag}\t#{window_width}\t#{window_height}\t#{window_zoomed_flag}\t#{" + clean + "@badge}\t#{@name_fallback}\t#{@name_locked}\t#{" + clean + "window_name}\t."
+	paneFormat   = "#{window_id}\t#{pane_id}\t#{pane_active}\t#{" + clean + "@tmux_sidebar_role}\t#{pane_floating_flag}\t#{pane_left}\t#{pane_top}\t#{pane_width}\t#{pane_height}\t#{pane_pid}\t#{pane_dead}\t#{" + clean + "pane_current_command}\t" + cleanPath + "\t."
+	clientFormat = "#{" + clean + "client_name}\t#{client_control_mode}\t#{" + clean + "client_flags}\t."
 )
 
 func atoi(s string) int { n, _ := strconv.Atoi(s); return n }
 
-// ParseSnapshot reads the output of the three list commands above.
-func ParseSnapshot(windows, panes, clients []string) Snapshot {
+// fields splits one record and checks its field count and terminator.
+func fields(kind, l string, n int) ([]string, error) {
+	f := strings.Split(l, "\t")
+	if len(f) != n+1 || f[n] != "." {
+		return nil, fmt.Errorf("snapshot: malformed %s line %q", kind, l)
+	}
+	return f[:n], nil
+}
+
+// ParseSnapshot reads the output of the three list commands above. Any
+// line it cannot parse fails the whole snapshot: acting on a partial view
+// of the session can kill windows that still hold user panes.
+func ParseSnapshot(windows, panes, clients []string) (Snapshot, error) {
 	var s Snapshot
 	for _, l := range windows {
-		f := strings.SplitN(l, "\t", 11)
-		if len(f) < 11 {
-			continue
+		f, err := fields("window", l, 11)
+		if err != nil {
+			return Snapshot{}, err
 		}
 		s.Windows = append(s.Windows, Window{
 			ID: f[0], Index: atoi(f[1]), Active: f[2] == "1", Last: f[3] == "1",
@@ -87,9 +107,9 @@ func ParseSnapshot(windows, panes, clients []string) Snapshot {
 		})
 	}
 	for _, l := range panes {
-		f := strings.SplitN(l, "\t", 13)
-		if len(f) < 13 {
-			continue
+		f, err := fields("pane", l, 13)
+		if err != nil {
+			return Snapshot{}, err
 		}
 		s.Panes = append(s.Panes, Pane{
 			Window: f[0], ID: f[1], Active: f[2] == "1", Role: f[3], Floating: f[4] == "1",
@@ -98,13 +118,40 @@ func ParseSnapshot(windows, panes, clients []string) Snapshot {
 		})
 	}
 	for _, l := range clients {
-		f := strings.SplitN(l, "\t", 3)
-		if len(f) < 3 {
-			continue
+		f, err := fields("client", l, 3)
+		if err != nil {
+			return Snapshot{}, err
 		}
 		s.Clients = append(s.Clients, Client{Name: f[0], Control: f[1] == "1", Flags: f[2]})
 	}
-	return s
+	return s, s.check()
+}
+
+// check rejects a snapshot whose windows and panes do not agree: every
+// window has at least one pane and every pane belongs to a listed window.
+func (s Snapshot) check() error {
+	n := map[string]int{}
+	for _, w := range s.Windows {
+		if !strings.HasPrefix(w.ID, "@") {
+			return fmt.Errorf("snapshot: bad window id %q", w.ID)
+		}
+		n[w.ID] = 0
+	}
+	for _, p := range s.Panes {
+		if _, ok := n[p.Window]; !ok {
+			return fmt.Errorf("snapshot: pane %s in unlisted window %s", p.ID, p.Window)
+		}
+		if !strings.HasPrefix(p.ID, "%") {
+			return fmt.Errorf("snapshot: bad pane id %q", p.ID)
+		}
+		n[p.Window]++
+	}
+	for _, w := range s.Windows {
+		if n[w.ID] == 0 {
+			return fmt.Errorf("snapshot: window %s has no panes", w.ID)
+		}
+	}
+	return nil
 }
 
 // Pane returns the pane with id, or nil.
@@ -316,4 +363,33 @@ func GitBranch(dir string) string {
 		}
 		d = parent
 	}
+}
+
+// BusyWindows is the set of rows whose Claude session is working.
+func BusyWindows(rows []ui.Row) map[string]bool {
+	out := map[string]bool{}
+	for _, r := range rows {
+		if r.Dot == ui.DotBusy {
+			out[r.ID] = true
+		}
+	}
+	return out
+}
+
+// AttentionToClear returns the windows whose "!" (attention) badge is
+// answered: their Claude session has turned busy since the previous build
+// (wasBusy). Only a transition counts, so a badge set while the session
+// still reports busy (a permission prompt) stays until work resumes.
+// wasBusy nil means there is no previous build.
+func AttentionToClear(rows []ui.Row, wasBusy map[string]bool) []string {
+	if wasBusy == nil {
+		return nil
+	}
+	var out []string
+	for _, r := range rows {
+		if r.Badge == "attention" && r.Dot == ui.DotBusy && !wasBusy[r.ID] {
+			out = append(out, r.ID)
+		}
+	}
+	return out
 }

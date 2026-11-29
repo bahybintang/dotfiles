@@ -9,23 +9,29 @@ import (
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/ui"
 )
 
+func snapshotLines() (w, p, c []string) {
+	return []string{
+			"@1\t1\t1\t0\t100\t30\t0\t\t\t1\tdotfiles\t.",
+			"@2\t2\t0\t1\t100\t30\t0\tdone\t1\t\tname with tabs\t.",
+			"@3\t3\t0\t0\t100\t30\t0\t\t\t\tlogs\t.",
+		},
+		[]string{
+			"@1\t%1\t0\tspacer\t0\t0\t0\t3\t30\t0\t0\tzsh\t/\t.",
+			"@1\t%2\t1\t\t0\t4\t0\t96\t30\t100\t0\tclaude\t/home/u/dotfiles\t.",
+			"@1\t%9\t0\tsidebar\t1\t0\t0\t3\t30\t900\t0\ttmux-sidebar\t/\t.",
+			"@2\t%3\t0\t\t0\t4\t0\t48\t30\t200\t0\tzsh\t/tmp\t.",
+			"@2\t%4\t1\t\t0\t53\t0\t47\t30\t300\t0\tzsh\t/home/u\t.",
+			"@3\t%5\t1\t\t0\t4\t0\t96\t30\t400\t0\ttail\t/var/log\t.",
+		},
+		[]string{"/dev/ttys1\t0\tattached,focused,UTF-8\t.", "client-1\t1\tattached,control-mode\t."}
+}
+
 func snapshot() Snapshot {
-	return ParseSnapshot(
-		[]string{
-			"@1\t1\t1\t0\t100\t30\t0\t\t\t1\tdotfiles",
-			"@2\t2\t0\t1\t100\t30\t0\tdone\t1\t\tname\twith\ttabs",
-			"@3\t3\t0\t0\t100\t30\t0\t\t\t\tlogs",
-		},
-		[]string{
-			"@1\t%1\t0\tspacer\t0\t0\t0\t3\t30\t0\t0\tzsh\t/",
-			"@1\t%2\t1\t\t0\t4\t0\t96\t30\t100\t0\tclaude\t/home/u/dotfiles",
-			"@1\t%9\t0\tsidebar\t1\t0\t0\t3\t30\t900\t0\ttmux-sidebar\t/",
-			"@2\t%3\t0\t\t0\t4\t0\t48\t30\t200\t0\tzsh\t/tmp",
-			"@2\t%4\t1\t\t0\t53\t0\t47\t30\t300\t0\tzsh\t/home/u",
-			"@3\t%5\t1\t\t0\t4\t0\t96\t30\t400\t0\ttail\t/var/log",
-		},
-		[]string{"/dev/ttys1\t0\tattached,focused,UTF-8", "client-1\t1\tattached,control-mode"},
-	)
+	s, err := ParseSnapshot(snapshotLines())
+	if err != nil {
+		panic(err)
+	}
+	return s
 }
 
 func TestParseSnapshot(t *testing.T) {
@@ -33,7 +39,7 @@ func TestParseSnapshot(t *testing.T) {
 	if len(s.Windows) != 3 || len(s.Panes) != 6 || len(s.Clients) != 2 {
 		t.Fatalf("parsed %d/%d/%d", len(s.Windows), len(s.Panes), len(s.Clients))
 	}
-	if w := s.Windows[1]; w.Name != "name\twith\ttabs" || w.Badge != "done" || !w.Fallback || !w.Last {
+	if w := s.Windows[1]; w.Name != "name with tabs" || w.Badge != "done" || !w.Fallback || !w.Last {
 		t.Errorf("window 2 %+v", w)
 	}
 	if !s.Windows[0].Locked {

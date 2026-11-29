@@ -139,7 +139,8 @@ func (s *Sidebar) newWindow(after string) {
 			base = a.ID
 		}
 	}
-	cmd := "new-window -c " + tmux.Quote(s.activePath(base))
+	// -c is format-expanded: a '#' in the folder name must stay literal.
+	cmd := "new-window -c " + tmux.Quote(tmux.EscapeFormat(s.activePath(base)))
 	if after != "" {
 		cmd += " -a -t " + after
 	} else {
@@ -198,13 +199,13 @@ func (s *Sidebar) closeWindow(win string) {
 		return
 	}
 	prompt := fmt.Sprintf("Close window %d (%s)? (y/n)", w.Index, w.Name)
-	cmd := "run -b " + tmux.Quote(s.selfCmd("msg", s.sid, "kill", win))
+	cmd := "run -b " + tmux.Quote(tmux.EscapeFormat(s.selfCmd("msg", s.sid, "kill", win)))
 	s.ctl.Run("confirm-before -c " + tmux.Quote(clients[0].Name) + " -p " + tmux.Quote(tmux.EscapeFormat(prompt)) + " " + tmux.Quote(cmd))
 }
 
 func (s *Sidebar) killWindow(win string) {
 	if a := s.snap.ActiveWindow(); a != nil && a.ID == win {
-		s.killActiveWindow(win)
+		s.killActiveWindow(win, -1)
 		return
 	}
 	s.ctl.Run("kill-window -t " + win)
@@ -216,11 +217,14 @@ func (s *Sidebar) menu(row, x, y int) {
 		return
 	}
 	r := s.rows[row]
+	// Menu commands are format-expanded when the menu is built and again
+	// by run-shell, so the shell command is escaped twice.
+	esc2 := func(sh string) string { return tmux.EscapeFormat(tmux.EscapeFormat(sh)) }
 	act := func(a string) string {
-		return tmux.Quote("run -b " + tmux.Quote(s.selfCmd("msg", s.sid, a, r.ID)))
+		return tmux.Quote("run -b " + tmux.Quote(esc2(s.selfCmd("msg", s.sid, a, r.ID))))
 	}
 	autoname := "set -wu -t " + r.ID + " @name_locked ; run -b " +
-		tmux.Quote(s.selfCmd("name", "--window", r.ID, "--force")+" >/dev/null 2>&1 || true")
+		tmux.Quote(esc2(s.selfCmd("name", "--window", r.ID, "--force")+" >/dev/null 2>&1 || true"))
 	title := tmux.EscapeFormat(fmt.Sprintf(" %d %s ", r.Index, r.Name))
 	items := []string{
 		"Rename", "r", act("rename"),

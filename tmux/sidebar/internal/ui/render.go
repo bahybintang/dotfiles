@@ -335,7 +335,16 @@ func (v View) rowCollapsed(i int, r Row, base string) (string, string) {
 	}
 	numW := v.Width - 1
 	l1 := line(v.Width, bg, seg{g, style{fg: fg, bold: true}}, seg{padLeft(strconv.Itoa(r.Index), numW), numSt})
+	// The second line is free on the rail: the dim fallback-name marker
+	// goes there, right-aligned under the number.
 	l2 := line(v.Width, bg)
+	if r.Fallback && v.Width >= 1 {
+		mfg := Surface2
+		if r.Active {
+			mfg = Crust
+		}
+		l2 = line(v.Width, bg, seg{padLeft("⌁", v.Width), style{fg: mfg}})
+	}
 	return l1, l2
 }
 

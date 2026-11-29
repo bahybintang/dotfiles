@@ -51,6 +51,12 @@ func TestRenderCollapsed(t *testing.T) {
 	if p[5] != "!12" {
 		t.Errorf("badge row %q", p[5])
 	}
+	if p[6] != "  ⌁" {
+		t.Errorf("fallback marker line %q", p[6])
+	}
+	if p[2] != "   " || p[4] != "   " {
+		t.Errorf("non-fallback second lines %q %q", p[2], p[4])
+	}
 	foot := strings.Join(p[len(p)-4:], "|")
 	if foot != "───| ⚠ |!1 | b " {
 		t.Errorf("footer %q", foot)

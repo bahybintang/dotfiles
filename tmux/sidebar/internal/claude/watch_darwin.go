@@ -19,6 +19,9 @@ type Watcher struct {
 	files map[string]int // path -> fd
 	mu    sync.Mutex
 	pids  map[int]bool
+	// failed holds pids whose registration failed, so each causes at most
+	// one extra reload.
+	failed map[int]bool
 }
 
 // Watch starts watching dir with kqueue: the directory itself (entries
@@ -30,7 +33,7 @@ func Watch(dir string) (*Watcher, error) {
 		return nil, err
 	}
 	unix.CloseOnExec(kq)
-	w := &Watcher{C: make(chan struct{}, 1), dir: dir, kq: kq, dirFd: -1, files: map[string]int{}, pids: map[int]bool{}}
+	w := &Watcher{C: make(chan struct{}, 1), dir: dir, kq: kq, dirFd: -1, files: map[string]int{}, pids: map[int]bool{}, failed: map[int]bool{}}
 	w.sync()
 	go w.loop()
 	return w, nil
@@ -80,22 +83,55 @@ func (w *Watcher) sync() {
 }
 
 // WatchPids registers process-exit notifications for pids not yet watched.
+// A pid whose registration fails (ESRCH: it already exited) is not kept as
+// watched, so a later call can try again and the exit is not waited on
+// forever.
 func (w *Watcher) WatchPids(pids []int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	var evs []unix.Kevent_t
 	for _, pid := range pids {
-		if w.pids[pid] {
+		if w.pids[pid] || pid <= 0 {
 			continue
 		}
 		w.pids[pid] = true
 		ev := unix.Kevent_t{}
-		unix.SetKevent(&ev, pid, unix.EVFILT_PROC, unix.EV_ADD|unix.EV_ONESHOT)
+		// EV_RECEIPT returns one result per change instead of stopping at
+		// the first error, and never dequeues a pending event.
+		unix.SetKevent(&ev, pid, unix.EVFILT_PROC, unix.EV_ADD|unix.EV_ONESHOT|unix.EV_RECEIPT)
 		ev.Fflags = unix.NOTE_EXIT
 		evs = append(evs, ev)
 	}
-	if len(evs) > 0 {
-		unix.Kevent(w.kq, evs, nil, nil)
+	if len(evs) == 0 {
+		return
+	}
+	res := make([]unix.Kevent_t, len(evs))
+	n, err := unix.Kevent(w.kq, evs, res, &unix.Timespec{})
+	if err != nil {
+		for _, ev := range evs {
+			delete(w.pids, int(ev.Ident))
+		}
+		return
+	}
+	fresh := false
+	for _, r := range res[:n] {
+		if r.Flags&unix.EV_ERROR != 0 && r.Data != 0 {
+			pid := int(r.Ident)
+			delete(w.pids, pid)
+			if !w.failed[pid] {
+				w.failed[pid] = true
+				fresh = true
+			}
+		}
+	}
+	if fresh {
+		// A Claude that exited before it could be watched: reload now.
+		// Once per pid, so a pid that keeps failing (a zombie still
+		// passes kill -0) cannot spin the reload loop.
+		select {
+		case w.C <- struct{}{}:
+		default:
+		}
 	}
 }
 

@@ -27,18 +27,29 @@ type block struct {
 // notifications without hooks, and runs commands without a fork each.
 // It attaches with ignore-size,no-output so it never sizes windows; other
 // code that counts clients must skip client_control_mode=1.
+//
+// Replies are matched to commands by order. A reply that never comes (Run
+// times out) would shift every later reply onto the wrong command, so a
+// timeout kills the client instead: Done closes and the owner restarts.
+// (The %begin command number cannot be used to match: tmux numbers
+// commands server-wide, so the client does not know it in advance.)
 type Control struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	mu     sync.Mutex
-	resp   chan block
-	Events chan Event
-	Done   chan struct{}
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	mu      sync.Mutex
+	resp    chan block
+	Events  chan Event
+	Done    chan struct{}
+	timeout time.Duration
 }
 
 // Dial attaches a control client to session (an id like "$0").
 func Dial(session string) (*Control, error) {
-	args := append(baseArgs(), "-C", "attach-session", "-t", session, "-f", "no-output,ignore-size")
+	base, err := baseArgs()
+	if err != nil {
+		return nil, err
+	}
+	args := append(base, "-C", "attach-session", "-t", session, "-f", "no-output,ignore-size")
 	cmd := exec.Command(Bin, args...)
 	cmd.Env = envWithoutTMUX()
 	stdin, err := cmd.StdinPipe()
@@ -52,15 +63,21 @@ func Dial(session string) (*Control, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	c := newControl(stdin, stdout)
+	c.cmd = cmd
+	return c, nil
+}
+
+func newControl(stdin io.WriteCloser, stdout io.Reader) *Control {
 	c := &Control{
-		cmd:    cmd,
-		stdin:  stdin,
-		resp:   make(chan block, 16),
-		Events: make(chan Event, 512),
-		Done:   make(chan struct{}),
+		stdin:   stdin,
+		resp:    make(chan block, 16),
+		Events:  make(chan Event, 512),
+		Done:    make(chan struct{}),
+		timeout: 3 * time.Second,
 	}
 	go c.read(stdout)
-	return c, nil
+	return c
 }
 
 func (c *Control) read(r io.Reader) {
@@ -75,7 +92,14 @@ func (c *Control) read(r io.Reader) {
 			if strings.HasPrefix(line, "%end ") || strings.HasPrefix(line, "%error ") {
 				cur.err = strings.HasPrefix(line, "%error ")
 				if mine {
-					c.resp <- *cur
+					select {
+					case c.resp <- *cur:
+					default:
+						// Nobody is waiting for this many replies: the
+						// stream no longer lines up with our commands.
+						c.kill()
+						return
+					}
 				}
 				cur = nil
 				continue
@@ -108,23 +132,46 @@ func (c *Control) read(r io.Reader) {
 	}
 }
 
+func (c *Control) kill() {
+	if c.cmd != nil && c.cmd.Process != nil {
+		c.cmd.Process.Kill()
+	}
+	if c.stdin != nil {
+		c.stdin.Close()
+	}
+}
+
 // Run sends commands as one line and returns each command's output lines.
+// On a timeout the control client is killed (see Control).
 func (c *Control) Run(cmds ...string) ([][]string, error) {
 	if len(cmds) == 0 {
 		return nil, nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	select {
+	case <-c.Done:
+		return nil, errors.New("tmux: control client exited")
+	default:
+	}
 	line := strings.Join(cmds, " ; ")
-	if strings.ContainsAny(line, "\n") {
+	if strings.ContainsAny(line, "\n\r") {
 		return nil, errors.New("tmux: newline in command")
+	}
+	// Replies left over from an earlier failed line would be read as ours.
+	for drained := false; !drained; {
+		select {
+		case <-c.resp:
+		default:
+			drained = true
+		}
 	}
 	if _, err := io.WriteString(c.stdin, line+"\n"); err != nil {
 		return nil, err
 	}
 	out := make([][]string, 0, len(cmds))
 	var firstErr error
-	timeout := time.NewTimer(3 * time.Second)
+	timeout := time.NewTimer(c.timeout)
 	defer timeout.Stop()
 	for range cmds {
 		select {
@@ -140,7 +187,8 @@ func (c *Control) Run(cmds ...string) ([][]string, error) {
 		case <-c.Done:
 			return out, errors.New("tmux: control client exited")
 		case <-timeout.C:
-			return out, errors.New("tmux: control command timed out")
+			c.kill()
+			return out, errors.New("tmux: control command timed out; control client killed")
 		}
 	}
 	return out, firstErr
@@ -149,11 +197,15 @@ func (c *Control) Run(cmds ...string) ([][]string, error) {
 // Close detaches the control client.
 func (c *Control) Close() {
 	c.stdin.Close()
+	if c.cmd == nil {
+		return
+	}
 	done := make(chan struct{})
 	go func() { c.cmd.Wait(); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(time.Second):
 		c.cmd.Process.Kill()
+		<-done
 	}
 }

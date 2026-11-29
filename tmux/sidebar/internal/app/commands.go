@@ -16,6 +16,16 @@ import (
 
 func serverKey() string { return ipc.ServerKey(tmux.SocketPath()) }
 
+// needServer reports whether the tmux server is known; when it is not, the
+// command must exit without touching any server (never tmux's default).
+func needServer() bool {
+	if _, err := tmux.ResolveSocket(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return false
+	}
+	return true
+}
+
 // Hook indices [70]-[79] belong to this binary (tmux.conf uses 10/20/50).
 // They restart the sidebar when its pane goes away with the user still
 // attached (kill-window on the window holding it, a crash). The guard is
@@ -24,19 +34,14 @@ func serverKey() string { return ipc.ServerKey(tmux.SocketPath()) }
 // fails instead: its target is the dead pane.)
 func hooks(exe string) [][]string {
 	missing := "#{S:#{?session_attached,#{?#{W:#{P:#{?#{==:#{@tmux_sidebar_role}," + RoleSidebar + "},1,}}},,x},}}"
-	inner := "run -b " + dquote(exe+" start")
-	cmd := "if -F '" + missing + "' '" + inner + "'"
+	// run-shell expands formats, so a '#' in the path is doubled.
+	inner := "run -b " + tmux.Quote(tmux.EscapeFormat(tmux.ShellQuote(exe)+" start"))
+	cmd := "if -F " + tmux.Quote(missing) + " " + tmux.Quote(inner)
 	var out [][]string
 	for i, h := range []string{"pane-exited", "window-unlinked", "after-kill-pane"} {
 		out = append(out, []string{"set-hook", "-g", fmt.Sprintf("%s[%d]", h, 70+i), cmd})
 	}
 	return out
-}
-
-// dquote wraps s in tmux double quotes.
-func dquote(s string) string {
-	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`)
-	return `"` + r.Replace(s) + `"`
 }
 
 func hookNames() []string {
@@ -55,8 +60,12 @@ func joinCmds(cmds [][]string) []string {
 }
 
 func lockStart() func() {
-	os.MkdirAll(ipc.Dir(), 0o700)
-	f, err := os.OpenFile(filepath.Join(ipc.Dir(), serverKey()+".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	d, err := ipc.EnsureDir()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "tmux-sidebar:", err)
+		return func() {}
+	}
+	f, err := os.OpenFile(filepath.Join(d, serverKey()+".lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return func() {}
 	}
@@ -84,6 +93,9 @@ func crashLoop() bool {
 // Start is `tmux-sidebar start`: idempotent; ensures a sidebar in every
 // session that has a terminal client attached.
 func Start(args []string) int {
+	if !needServer() {
+		return 1
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return 1
@@ -138,6 +150,9 @@ func Start(args []string) int {
 // Stop is `tmux-sidebar stop`: removes every sidebar pane, spacer and hook,
 // and turns the status bar back on.
 func Stop(args []string) int {
+	if !needServer() {
+		return 1
+	}
 	var unhook [][]string
 	for _, h := range hookNames() {
 		unhook = append(unhook, []string{"set-hook", "-gu", h})
@@ -164,6 +179,9 @@ func Stop(args []string) int {
 // Refresh is `tmux-sidebar refresh [window-id]`: one datagram per running
 // sidebar, no tmux round trip.
 func Refresh(args []string) int {
+	if !needServer() {
+		return 1
+	}
 	msg := "refresh"
 	if len(args) > 0 {
 		msg += " " + args[0]
@@ -174,6 +192,9 @@ func Refresh(args []string) int {
 
 // TogglePin is `tmux-sidebar toggle-pin`, for the current client's session.
 func TogglePin(args []string) int {
+	if !needServer() {
+		return 1
+	}
 	sid, err := tmux.Run("display-message", "-p", "#{session_id}")
 	if err != nil {
 		return 1
@@ -188,6 +209,9 @@ func TogglePin(args []string) int {
 // Msg is the internal `tmux-sidebar msg <session-id> <action> <window-id>`
 // used by menu items and confirm prompts.
 func Msg(args []string) int {
+	if !needServer() {
+		return 1
+	}
 	if len(args) < 3 {
 		return 2
 	}
@@ -199,11 +223,14 @@ func Msg(args []string) int {
 
 // ResurrectFilter is `tmux-sidebar resurrect-filter <save-file>`.
 func ResurrectFilter(args []string) int {
+	if !needServer() {
+		return 1
+	}
 	if len(args) < 1 {
 		fmt.Fprintln(os.Stderr, "usage: tmux-sidebar resurrect-filter <save-file>")
 		return 2
 	}
-	out, err := tmux.Run("list-panes", "-a", "-F", "#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_id}\t#{@tmux_sidebar}")
+	out, err := tmux.Run("list-panes", "-a", "-F", "#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_id}\t#{@tmux_sidebar}\t#{pane_pid}")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "tmux-sidebar:", err)
 		return 1
@@ -211,8 +238,9 @@ func ResurrectFilter(args []string) int {
 	var refs []resurrect.PaneRef
 	for _, l := range tmux.Lines(out) {
 		f := strings.Split(l, "\t")
-		if len(f) == 5 && f[4] == "1" {
-			refs = append(refs, resurrect.PaneRef{Session: f[0], Window: f[1], Index: f[2], ID: f[3]})
+		if len(f) == 6 && f[4] == "1" {
+			pid, _ := strconv.Atoi(f[5])
+			refs = append(refs, resurrect.PaneRef{Session: f[0], Window: f[1], Index: f[2], ID: f[3], Pid: pid})
 		}
 	}
 	if err := resurrect.FilterFile(args[0], refs); err != nil {

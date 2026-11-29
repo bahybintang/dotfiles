@@ -56,6 +56,7 @@ type Sidebar struct {
 	staleN     int
 	lastActive map[string]string
 	badges     map[string]string
+	wasBusy    map[string]bool // windows whose Claude was busy at the last build
 	borderSync bool
 
 	expanded, pinned bool
@@ -70,6 +71,7 @@ type Sidebar struct {
 	flash            string
 	menuReq          *menuReq
 	menuOpen         bool // a menu may be on screen: do not collapse under it
+	menuAt           time.Time
 	spin             int
 
 	collapseC chan struct{}
@@ -100,8 +102,13 @@ func RunUI(args []string) int {
 		minuteC:    make(chan struct{}, 1),
 		resolvedC:  make(chan struct{}, 1),
 	}
+	if _, err := tmux.ResolveSocket(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	s.exe, _ = os.Executable()
 	s.home, _ = os.UserHomeDir()
+	capLog()
 	return s.run()
 }
 
@@ -226,11 +233,7 @@ func (s *Sidebar) run() (code int) {
 		case <-s.resolvedC:
 			s.staleN = s.stale.Count(s.sessions, nil)
 		case <-s.collapseC:
-			if s.expanded && !s.pinned && s.edit == nil && s.pressed == nil && !s.menuOpen && time.Since(s.lastMouse) >= collapseAfter-50*time.Millisecond {
-				s.expanded = false
-				s.hover, s.hoverPlus = -1, false
-				dirty = true
-			}
+			dirty = s.onCollapseTimer()
 		case <-s.flashC:
 			s.flash = ""
 		case <-s.minuteC:
@@ -246,15 +249,27 @@ func (s *Sidebar) run() (code int) {
 			s.menuReq = nil
 			s.render()
 			s.menu(r.row, r.x, r.y)
-			s.menuOpen = true
+			s.menuOpen, s.menuAt = true, time.Now()
 		}
 		s.render()
 	}
 	return 0
 }
 
+const (
+	logName = "sidebar.log"
+	logKeep = 256 << 10 // sidebar.log is cut to its last 256 KB at start
+)
+
+// capLog trims sidebar.log once per sidebar start.
+func capLog() {
+	if f, err := ipc.OpenLog(logName, logKeep, logKeep); err == nil {
+		f.Close()
+	}
+}
+
 func logf(format string, a ...any) {
-	f, err := os.OpenFile(ipc.Dir()+"/sidebar.log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	f, err := ipc.OpenLog(logName, 0, 0)
 	if err != nil {
 		return
 	}
@@ -326,7 +341,7 @@ func (s *Sidebar) onMinute() {
 	// with the status bar off. Its script throttles itself.
 	cs := s.home + "/.tmux/plugins/tmux-continuum/scripts/continuum_save.sh"
 	if st, err := os.Stat(cs); err == nil && st.Mode()&0o111 != 0 {
-		s.ctl.Run("run -b " + tmux.Quote(tmux.ShellQuote(cs)))
+		s.ctl.Run("run -b " + tmux.Quote(tmux.EscapeFormat(tmux.ShellQuote(cs))))
 	}
 }
 
@@ -416,7 +431,13 @@ func (s *Sidebar) reload() bool {
 		}
 		return false
 	}
-	s.snap = ParseSnapshot(out[0], out[1], out[2])
+	snap, err := ParseSnapshot(out[0], out[1], out[2])
+	if err != nil {
+		// Keep the last good snapshot; the next event reloads again.
+		logf("reload: %v", err)
+		return false
+	}
+	s.snap = snap
 	for _, p := range s.snap.Panes {
 		if p.Active && p.Role == "" {
 			s.lastActive[p.Window] = p.ID
@@ -475,11 +496,17 @@ func (s *Sidebar) reconcile() bool {
 		if len(snap.UserPanes(w.ID)) == 0 {
 			// Only our panes are left: the user closed their last pane.
 			// Close the window the way tmux would have.
+			n := 0
+			for _, p := range snap.Panes {
+				if p.Window == w.ID {
+					n++
+				}
+			}
 			if w.Active && len(snap.Windows) > 1 {
-				s.killActiveWindow(w.ID)
+				s.killActiveWindow(w.ID, n)
 				return true
 			}
-			cmds = append(cmds, "kill-window -t "+w.ID)
+			cmds = append(cmds, killIfOnlyRoles(w.ID, n))
 			continue
 		}
 		if w.Zoomed {
@@ -616,9 +643,26 @@ func (s *Sidebar) follow(win *Window) {
 	}
 }
 
+// killIfOnlyRoles kills win only if, when tmux runs it, the window still
+// has exactly n panes and none of them is a user pane (no role). The check
+// runs inside tmux, so a pane opened since the snapshot, or a snapshot that
+// missed one, leaves the window alone.
+func killIfOnlyRoles(win string, n int) string {
+	cond := fmt.Sprintf("#{&&:#{==:#{window_panes},%d},#{==:#{P:#{?#{@tmux_sidebar_role},,x}},}}", n)
+	return "if -F -t " + win + " " + tmux.Quote(cond) + " " + tmux.Quote("kill-window -t "+win)
+}
+
 // killActiveWindow closes the window the sidebar is in, moving the sidebar
-// out first so it survives.
-func (s *Sidebar) killActiveWindow(win string) {
+// out first so it survives. rolePanes >= 0 makes the kill conditional:
+// win must hold only that many sidebar-owned panes (counted before the
+// sidebar leaves). rolePanes < 0 is an explicit user close.
+func (s *Sidebar) killActiveWindow(win string, rolePanes int) {
+	kill := func(n int) string {
+		if rolePanes < 0 {
+			return "kill-window -t " + win
+		}
+		return killIfOnlyRoles(win, n)
+	}
 	var target *Window
 	for i := range s.snap.Windows {
 		w := &s.snap.Windows[i]
@@ -630,17 +674,37 @@ func (s *Sidebar) killActiveWindow(win string) {
 		}
 	}
 	if target == nil {
-		s.ctl.Run("kill-window -t " + win)
+		s.ctl.Run(kill(rolePanes))
 		return
 	}
 	s.ctl.Run("select-window -t " + target.ID)
 	s.follow(target)
-	s.ctl.Run("kill-window -t " + win)
+	// The sidebar has left win (when follow worked): one pane fewer.
+	n := rolePanes
+	if me := s.snap.Pane(s.self); me != nil && me.Window == win {
+		n--
+	}
+	s.ctl.Run(kill(n))
 }
 
 func (s *Sidebar) buildRows() {
 	byPane := ClaudeByPane(s.snap, s.sessions, claude.Ppid)
 	s.rows = BuildRows(s.snap, byPane, s.lastActive, s.home)
+	// The hooks clear "!" on prompt and tool use; this covers a session
+	// that resumes without one (and an older hook binary).
+	if ids := AttentionToClear(s.rows, s.wasBusy); len(ids) > 0 {
+		cmds := make([]string, 0, len(ids))
+		for _, id := range ids {
+			cmds = append(cmds, "set -wu -t "+id+" @badge")
+			if i := s.rowIndex(id); i >= 0 {
+				s.rows[i].Badge = ""
+			}
+		}
+		if _, err := s.ctl.Run(cmds...); err != nil {
+			logf("badge: %v", err)
+		}
+	}
+	s.wasBusy = BusyWindows(s.rows)
 	busy := false
 	for _, r := range s.rows {
 		if r.Dot == ui.DotBusy {
@@ -706,6 +770,32 @@ func (s *Sidebar) render() {
 		return
 	}
 	s.term.Draw(ui.Render(s.view()))
+}
+
+// menuGrace is how long a menu is assumed open without a result: tmux
+// does not report a menu dismissed with Esc or a click outside it.
+const menuGrace = 5 * time.Second
+
+// onCollapseTimer collapses the overlay once the pointer has been away
+// long enough. While a menu, a press or an edit holds it open the timer is
+// re-armed, so the overlay still collapses once that ends.
+func (s *Sidebar) onCollapseTimer() bool {
+	if !s.expanded || s.pinned {
+		return false
+	}
+	if s.menuOpen && time.Since(s.menuAt) >= menuGrace {
+		s.menuOpen = false
+	}
+	if s.edit != nil || s.pressed != nil || s.menuOpen {
+		s.armCollapse()
+		return false
+	}
+	if time.Since(s.lastMouse) < collapseAfter-50*time.Millisecond {
+		return false
+	}
+	s.expanded = false
+	s.hover, s.hoverPlus = -1, false
+	return true
 }
 
 func (s *Sidebar) armCollapse() {
