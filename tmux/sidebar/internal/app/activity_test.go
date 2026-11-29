@@ -1,0 +1,146 @@
+package app
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/namer"
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/ui"
+)
+
+func TestIndicator(t *testing.T) {
+	var ind indicator
+	t0 := time.Unix(1_800_000_000, 0)
+	if ind.set("!", t0) || ind.current(t0) != "" {
+		t.Error("an information glyph is not an outcome")
+	}
+	for _, g := range []string{namer.GlyphDone, namer.GlyphSkip, namer.GlyphFallback} {
+		ind.set(g, t0)
+		if ind.current(t0.Add(time.Second)) != g || ind.current(t0.Add(outcomeFor)) != "" {
+			t.Errorf("%s: shown %q, then %q", g, ind.current(t0.Add(time.Second)), ind.current(t0.Add(outcomeFor)))
+		}
+	}
+	// A failure stays until the next outcome, or until seen.
+	ind.set(namer.GlyphFail, t0)
+	if ind.current(t0.Add(time.Hour)) != namer.GlyphFail {
+		t.Error("failure expired")
+	}
+	ind.set(namer.GlyphDone, t0.Add(time.Hour))
+	if ind.current(t0.Add(time.Hour)) != namer.GlyphDone {
+		t.Error("next outcome did not replace the failure")
+	}
+	ind.set(namer.GlyphFail, t0)
+	ind.seen()
+	if ind.current(t0) != "" {
+		t.Error("seen failure still shown")
+	}
+}
+
+// Outcomes from other processes arrive through the log; the footer shows
+// the newest glyph, a running task shows the spinner (with a count above
+// one), the log view opens on a click on it and clears a failure.
+func TestActivityFooterAndLog(t *testing.T) {
+	s := manySidebar(3)
+	defer stop(s)
+	s.logOff = namer.ActivitySize()
+	namer.LogActivity(namer.GlyphDone, "named %3 “x”")
+	namer.LogActivity(namer.GlyphFail, "naming %5 failed")
+	s.readActivity()
+	v := s.view()
+	if v.ActGlyph != namer.GlyphFail || v.ActRun != 0 {
+		t.Fatalf("glyph %q run %d", v.ActGlyph, v.ActRun)
+	}
+	foot := ui.StripANSI(ui.Render(v)[v.Height-1])
+	if !strings.Contains(foot, "✕") {
+		t.Errorf("footer %q", foot)
+	}
+	s.rows[1].Naming, s.rows[2].Panes[0].Naming = true, true
+	v = s.view()
+	if v.ActRun != 2 || !strings.Contains(ui.StripANSI(ui.Render(v)[v.Height-1]), ui.Spinner(v.Spin)+"2") {
+		t.Errorf("running %d footer %q", v.ActRun, ui.StripANSI(ui.Render(v)[v.Height-1]))
+	}
+	s.rows[1].Naming, s.rows[2].Panes[0].Naming = false, false
+	// Click the glyph: the log opens, the failure is seen.
+	g := s.layout()
+	if g.ActY < 0 {
+		t.Fatal("no activity glyph on the footer")
+	}
+	s.onInput(lpress(g.ActFrom, g.ActY))
+	s.onInput(release(g.ActFrom, g.ActY))
+	if !s.logOpen || s.view().ActGlyph != "" {
+		t.Fatalf("log open %v glyph %q", s.logOpen, s.view().ActGlyph)
+	}
+	p := ui.Render(s.view())
+	joined := ui.StripANSI(strings.Join(p, "\n"))
+	if !strings.Contains(joined, "activity log") || !strings.Contains(joined, "✕ naming %5 failed") {
+		t.Errorf("log view:\n%s", joined)
+	}
+	// New lines while it is open; navigation; Esc closes.
+	for i := 0; i < 40; i++ {
+		namer.LogActivity(namer.GlyphSkip, "line")
+	}
+	s.readActivity()
+	s.onKey(ui.Key{Rune: 'k'})
+	s.onKey(ui.Key{Rune: 'k'})
+	if s.logBack != 2 {
+		t.Errorf("k: back %d", s.logBack)
+	}
+	s.onKey(ui.Key{Rune: 'G'})
+	if s.logBack != 0 {
+		t.Errorf("G: back %d", s.logBack)
+	}
+	s.onKey(ui.Key{Rune: 'g'})
+	s.onKey(ui.Key{Rune: 'g'})
+	if s.logBack != len(s.logLines)-1 {
+		t.Errorf("gg: back %d of %d", s.logBack, len(s.logLines))
+	}
+	s.onKey(ui.Key{Name: "esc"})
+	if s.logOpen {
+		t.Error("esc did not close")
+	}
+	s.onKey(ui.Key{Rune: 'L'})
+	if !s.logOpen {
+		t.Error("L did not open")
+	}
+}
+
+// R renames the cursor's row now: a locked name is unlocked and its input
+// forgotten first; an unlocked one keeps its input (the namer then skips
+// an unchanged one without a model call).
+func TestRenameNow(t *testing.T) {
+	s := testSidebar(ui.ExpandedWidth)
+	defer stop(s)
+	s.kbd, s.curWin, s.curPane = true, "@2", "%3"
+	s.onKey(ui.Key{Rune: 'R'})
+	c := strings.Join(cmds(s).cmds, "\n")
+	if !hasArgs(c, "name", "--pane", "%3", "--pane-only", "--force") || strings.Contains(c, "@pane_name_input") {
+		t.Errorf("R on an unlocked shell pane:\n%s", c)
+	}
+	cmds(s).reset()
+	s.snap.Panes[3].NameLocked = true
+	s.onKey(ui.Key{Rune: 'R'})
+	c = strings.Join(cmds(s).cmds, "\n")
+	if !strings.Contains(c, "set -pu -t %3 @pane_name_locked") || !strings.Contains(c, "set -pu -t %3 @pane_name_input") {
+		t.Errorf("R on a locked pane:\n%s", c)
+	}
+	cmds(s).reset()
+	s.menuAction("rerun", "@1")
+	if c := strings.Join(cmds(s).cmds, "\n"); !hasArgs(c, "name", "--window", "@1", "--force") {
+		t.Errorf("menu rerun window:\n%s", c)
+	}
+}
+
+// hasArgs reports whether a run -b line carries these arguments in order
+// (each shell-quoted, then tmux-quoted).
+func hasArgs(c string, args ...string) bool {
+	at := 0
+	for _, a := range args {
+		i := strings.Index(c[at:], a)
+		if i < 0 {
+			return false
+		}
+		at += i + len(a)
+	}
+	return true
+}

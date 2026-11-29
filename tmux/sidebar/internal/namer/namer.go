@@ -43,6 +43,10 @@ type Input struct {
 	ClaudeName string   // Claude session name, for the local fallback
 	Key        string   // dominant folder (repo root or cwd) of the window
 	PromptPane string   // pane whose prompt is used; not sent to a model
+	// Describe asks the model for a description and keywords as well
+	// (pane_describe). Not part of the input's hash: it does not change
+	// what is named from.
+	Describe bool
 }
 
 // Empty reports whether there is nothing to name from.
@@ -85,7 +89,9 @@ func (in Input) Text() string {
 type Result struct {
 	Name     string
 	Provider string
-	Fallback bool // made by a non-model provider
+	Fallback bool   // made by a non-model provider
+	Desc     string // for search (@pane_desc), "" when none
+	Keywords string // for search (@pane_keywords), "" when none
 }
 
 // Attempt records why a provider was passed over.
@@ -128,17 +134,25 @@ func Chain(ctx context.Context, ids []string, in Input, backoff func(id string) 
 			continue
 		}
 		name := strings.TrimSpace(raw)
+		var desc, kw string
 		if p.Model {
 			if bo != nil {
 				bo.Reset() // the provider answered; a bad answer is not an outage
 			}
-			name = Sanitize(raw)
+			var title string
+			title, desc, kw = ParseReply(raw)
+			name = Sanitize(title)
+			if !in.Describe {
+				desc, kw = "", ""
+			}
+		} else if in.Describe {
+			kw = LocalKeywords(in)
 		}
 		if name == "" {
 			tried = append(tried, Attempt{id, fmt.Errorf("%w: %.80q", errDiscarded, raw)})
 			continue
 		}
-		return Result{Name: name, Provider: id, Fallback: !p.Model}, tried
+		return Result{Name: name, Provider: id, Fallback: !p.Model, Desc: desc, Keywords: kw}, tried
 	}
 	return Result{}, tried
 }

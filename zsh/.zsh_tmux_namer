@@ -4,10 +4,12 @@
 # command lines in $TMPDIR/tmux-sidebar-$UID/cmdlog/<socket>/<pane> as
 # "<epoch>\t<cwd>\t<command>", redacted before they touch the disk, after a
 # "#tsn pid=<shell pid>" header the namer uses to ignore a log left by an
-# earlier pane with the same id. The namer merges the panes of a window. It
-# is started in the background after the 3rd command in a pane, and again
-# when the pane's repo/folder changes (it decides itself whether the window
-# needs a new name). Commands starting with a space are never logged.
+# earlier pane with the same id. The namer names the pane from its own
+# commands, and the window from its panes'. It is started in the background
+# after the 2nd command in a pane, and again when the pane's repo/folder
+# changes, never on every command (it decides itself whether the pane and
+# the window need a new name). Commands starting with a space are never
+# logged.
 
 [[ -n $TMUX && -n $TMUX_PANE ]] || return 0
 
@@ -23,6 +25,25 @@ _tsn_dir=${_tsn_dir%/}/tmux-sidebar-$UID
 typeset -g _tsn_file=$_tsn_dir/cmdlog/${${TMUX%%,*}//\//_}/${TMUX_PANE#%}
 typeset -ga _tsn_log=()
 typeset -gi _tsn_count=0 _tsn_ready=0
+# The namer's first run: after this many commands in the pane, the
+# settings' name_after (read from the settings file, no process spawned).
+typeset -gi _tsn_first=2
+typeset -g _tsn_conf=${XDG_CONFIG_HOME:-$HOME/.config}/tmux-sidebar/config.toml
+
+_tsn_read_first() {
+  emulate -L zsh -o extendedglob
+  local l v n=2
+  if [[ -r $_tsn_conf && -f $_tsn_conf ]]; then
+    for l in "${(@f)$(<$_tsn_conf)}"; do
+      [[ $l == [[:space:]]#\[* ]] && break # a [table]: the top level ends
+      [[ $l == [[:space:]]#name_after[[:space:]]#=* ]] || continue
+      v=${${${l#*=}%%\#*}//[^0-9]/}
+      [[ -n $v ]] && (( v >= 1 && v <= 20 )) && n=$v
+      break
+    done
+  fi
+  _tsn_first=$n
+}
 typeset -g _tsn_root= _tsn_named_root=
 
 # _tsn_root: the git root above $PWD, else $PWD (stat calls only).
@@ -113,7 +134,8 @@ _tsn_preexec() {
   # A log written by an older version may still be 0644.
   (( _tsn_ready == 1 )) && { zf_chmod 600 $_tsn_file 2>/dev/null; _tsn_ready=2 }
   (( ++_tsn_count ))
-  if (( _tsn_count == 3 )) || [[ _tsn_count -gt 3 && $_tsn_root != $_tsn_named_root ]]; then
+  (( _tsn_count <= 5 )) && _tsn_read_first
+  if (( _tsn_count == _tsn_first )) || [[ _tsn_count -gt _tsn_first && $_tsn_root != $_tsn_named_root ]]; then
     _tsn_named_root=$_tsn_root
     [[ -x $_tsn_bin ]] && $_tsn_bin name --pane $TMUX_PANE --auto </dev/null &>/dev/null &!
   fi

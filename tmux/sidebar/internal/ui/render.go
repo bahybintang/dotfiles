@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/search"
 )
 
 // Sidebar widths in terminal cells: the collapsed rail (and its tiled
@@ -43,6 +45,8 @@ type PaneRow struct {
 	Response bool   // Prompt is Claude's reply
 	Claude   bool   // a Claude session runs in it
 	Started  int64  // when the running turn started (unix seconds); 0 none
+	Fallback bool   // Name came from a fallback namer: dim ⌁ after it
+	Naming   bool   // a namer is naming it now (@naming): dim spinner, dim name
 }
 
 // Row is one window.
@@ -52,6 +56,7 @@ type Row struct {
 	Name     string
 	Active   bool
 	Fallback bool      // name came from a fallback namer: dim ⌁
+	Naming   bool      // a namer is naming it now (@naming)
 	Status   Status    // the highest of its panes'
 	Badge    string    // "attention" | "done" | "": for the flash and the footer
 	Panes    []PaneRow // every user pane; a single one is the window's own item
@@ -101,6 +106,44 @@ type View struct {
 	Search        *Search // nil unless a search is open
 	Flash         string  // badge kind while the rail flashes
 	Pinned        bool
+	// Scroll is the first content line of the list shown (the list scrolls
+	// between the search line and the footer); Layout clamps it.
+	Scroll int
+	// Compact: one line per window and pane item, no info or spacer lines
+	// and no blank lines. Only the user turns it on (c, or ▤).
+	Compact      bool
+	HoverCompact bool
+	NoPreviews   bool // settings: no prompt / reply preview lines
+	NoElapsed    bool // settings: no elapsed time on items
+	// Settings is the open settings menu, nil when closed: it replaces
+	// the list.
+	Settings      *SettingsMenu
+	HoverSettings bool // the ⚙ button
+	// The footer's activity glyph: ActRun tasks running (a spinner, with
+	// the count when more than one), else ActGlyph, an outcome (✓ · ⌁ ✕).
+	ActRun   int
+	ActGlyph string
+	// Log is the open activity log view, nil when closed: it replaces the
+	// list.
+	Log *LogView
+	// SearchData is the content a search also looks in; nil: names only.
+	SearchData *SearchData
+}
+
+// LogView is the activity log as drawn: its lines, oldest first, and how
+// many lines up from the newest it is scrolled.
+type LogView struct {
+	Lines []string // "HH:MM glyph text"
+	Back  int
+}
+
+// SettingsMenu is the settings list as drawn: a label and its value per
+// line, and the line under the cursor.
+type SettingsMenu struct {
+	Labels, Values []string
+	Headers        []bool // section headings: dim, no value, not selectable
+	Cursor         int
+	Hover          int // -1 none
 }
 
 // Expanded reports whether the frame is the wide view. Anything nearer
@@ -140,10 +183,25 @@ type Geometry struct {
 	SummaryY int // -1 when not drawn; the collapse button is on it
 	ButtonX  int // the ‹ / › button's column on the summary line, -1 none
 	SearchY  int // -1 when not drawn
-	PlusY    int // -1 when there is no room (or a search is open)
+	PlusY    int // -1 when scrolled out of view (or a search is open)
 	FooterY  int
-	Level    int // how crowded: see the Level constants
-	pieces   []piece
+	CompactX int // the compact toggle's column on the summary line, -1 none
+	// The footer's activity glyph: its line and columns, ActY -1 none.
+	ActY, ActFrom, ActTo int
+	SettingsX            int // the ⚙ button's column on the summary line, -1 none
+
+	// The list: content lines (the whole layout, scrolled or not) shown in
+	// ListH lines from ListTop, from content line Scroll on.
+	ListTop, ListH int
+	Scroll         int
+	MaxScroll      int
+	UpY, DownY     int      // the ▲ / ▼ indicator lines, -1 when not drawn
+	UpN, DownN     int      // windows hidden above / below
+	Content        []Placed // every content line, Y in content space
+	PlusLine       int      // content line of "+", -1 none
+
+	pieces  []piece // for Lines
+	cpieces []piece // for Content
 }
 
 // Placed is one content line and what it belongs to.
@@ -152,15 +210,6 @@ type Placed struct {
 	Hit   Hit
 	Start bool // the first line of its block: a header, or an item's first line
 }
-
-// Crowding levels, in the order space is given up; rows that do not fit
-// even without item lines are cut at the bottom.
-const (
-	LevelAiry      = iota
-	LevelNoBlanks  // no blank lines between windows
-	LevelNoDetails // no info lines (branch, status, prompt)
-	LevelNoPanes   // window headers only
-)
 
 // RowY is the line of window i's header, -1 when not drawn.
 func (g Geometry) RowY(i int) int {
@@ -194,83 +243,40 @@ func (g Geometry) BlockEnd(h Hit) int {
 	return end
 }
 
-// words is the open search's query, lowercased and split.
-func (v View) words() []string {
-	if v.Search == nil {
-		return nil
-	}
-	return strings.Fields(strings.ToLower(string(v.Search.Query)))
-}
-
-// matchWords reports whether every word occurs in one of texts.
-func matchWords(words []string, texts ...string) bool {
-	hay := strings.ToLower(strings.Join(texts, "\x00"))
-	for _, w := range words {
-		if !strings.Contains(hay, w) {
-			return false
-		}
-	}
-	return true
-}
-
-// filtered is what the search leaves on screen. Without a search (or an
-// empty query) everything is shown and everything matches.
-type filtered struct {
-	wins      []int   // rows shown, in order
-	panes     [][]int // per row: items shown
-	winMatch  []bool  // per row: the window itself matches (a cursor stop)
-	paneMatch [][]bool
-}
-
-func (v View) filter() filtered {
-	ws := v.words()
-	n := len(v.Rows)
-	f := filtered{panes: make([][]int, n), winMatch: make([]bool, n), paneMatch: make([][]bool, n)}
-	for i, r := range v.Rows {
-		f.paneMatch[i] = make([]bool, len(r.Panes))
-		if r.multi() {
-			f.winMatch[i] = matchWords(ws, r.Name)
-			for j, p := range r.Panes {
-				if matchWords(ws, p.Name, p.Branch, p.Folder) {
-					f.paneMatch[i][j] = true
-					f.panes[i] = append(f.panes[i], j)
-				}
-			}
-		} else {
-			texts := []string{r.Name}
-			if len(r.Panes) == 1 {
-				p := r.Panes[0]
-				texts = append(texts, p.Branch, p.Folder, p.Label)
-			}
-			f.winMatch[i] = matchWords(ws, texts...)
-			if f.winMatch[i] && len(r.Panes) == 1 {
-				f.panes[i] = []int{0}
-			}
-		}
-		if f.winMatch[i] || len(f.panes[i]) > 0 {
-			f.wins = append(f.wins, i)
-		}
-	}
-	return f
-}
-
 // piece is one drawable line of a window block.
 type piece struct {
-	kind     int // pieceHeader, pieceItem, pieceInfo
+	kind     int // pieceHeader, pieceItem, pieceInfo, pieceSpacer
 	row      int
-	pane     int // -1 for the header
+	pane     int // -1 for the header, spacerPane for a spacer
 	text     string
 	fg       string
-	lastItem bool // the window's last item: └, and no │ under it
-	nth      int  // line of its item: 0 the status line, 1 the next...
-	paneIdx  int  // the pane drawn (also for a single pane, whose pane is -1)
+	lastItem bool        // the window's last item: └, and no │ under it
+	nth      int         // line of its item: 0 the status line, 1 the next...
+	paneIdx  int         // the pane drawn (also for a single pane, whose pane is -1)
+	snip     *search.Hit // a search snippet line: highlight its matches
 }
 
 const (
 	pieceHeader = iota
 	pieceItem
 	pieceInfo
+	pieceSpacer  // the small gap between two pane items: only the tree's │
+	pieceSetting // a line of the settings menu
+	pieceLog     // a line of the activity log view
 )
+
+// CompactGlyph is the compact toggle on the summary line: ▤, one cell in
+// tmux (☰ U+2630 is two there, and pushed the collapse button off the
+// line).
+const CompactGlyph = "▤"
+
+// SettingsGlyph opens the settings menu: ⚙ without a variation selector,
+// one cell in tmux (measured with cursor_x on tmux 3.8).
+const SettingsGlyph = "⚙"
+
+// spacerPane is a spacer's pane: no pane's, so a pane cursor or hover
+// never covers it, while a window cursor does.
+const spacerPane = -2
 
 // infoLines are the lines under an item: `<BranchMark> branch` (or the folder),
 // what it waits for (or why it failed), and two lines at most of its last
@@ -296,6 +302,9 @@ func (v View) infoLines(p PaneRow, w int) []piece {
 		out = append(out, piece{text: Truncate(sanitize(WaitLabel(r)), tw), fg: Red})
 	}
 	pr := strings.Join(strings.Fields(sanitize(p.Prompt)), " ")
+	if v.NoPreviews {
+		pr = ""
+	}
 	switch {
 	case pr != "" && p.Response:
 		for k, l := range wrapLines(pr, tw-2, maxPrompt) {
@@ -339,10 +348,10 @@ func wrapLines(s string, w, n int) []string {
 }
 
 // block is the lines of window i at a crowding level, the header first.
-func (v View) block(i int, f filtered, level int) []piece {
+func (v View) block(i int, f filtered) []piece {
 	r := v.Rows[i]
 	out := []piece{{kind: pieceHeader, row: i, pane: -1}}
-	if !v.Expanded() || level >= LevelNoPanes {
+	if !v.Expanded() {
 		return out
 	}
 	w := v.inner()
@@ -355,11 +364,28 @@ func (v View) block(i int, f filtered, level int) []piece {
 			owner = -1 // a single pane's lines are the window's
 		}
 		var lines []piece
+		if k > 0 && r.multi() && !v.Compact {
+			out = append(out, piece{kind: pieceSpacer, row: i, pane: spacerPane, paneIdx: -1})
+		}
 		if r.multi() || p.Label != "" || p.Status != StatusNone {
 			lines = append(lines, piece{kind: pieceItem})
 		}
-		if level < LevelNoDetails {
-			lines = append(lines, v.infoLines(p, w)...)
+		var hit *search.Hit
+		if v.query() != "" {
+			hit = f.paneHit[i][j]
+		}
+		if !v.Compact {
+			if hit != nil && hit.Glyph != "" {
+				// A content hit: its snippet in place of the prompt preview.
+				q := p
+				q.Prompt, q.Response = "", false
+				lines = append(lines, v.infoLines(q, w)...)
+				sn := snippetLine(hit, w)
+				sn.nth = len(lines) + 1
+				lines = append(lines, sn)
+			} else {
+				lines = append(lines, v.infoLines(p, w)...)
+			}
 		}
 		for n := range lines {
 			lines[n].row, lines[n].pane, lines[n].lastItem, lines[n].paneIdx = i, owner, last, j
@@ -374,15 +400,20 @@ func (v View) block(i int, f filtered, level int) []piece {
 	return out
 }
 
-// Layout computes the geometry. Expanded: the summary line, the search
-// line, then one block per window (its header, then an item per pane with
-// its info lines), a blank line between blocks and before "+". When that
-// does not fit, the blank lines go first, then the info lines, then the
-// items; blocks that still do not fit are cut. Collapsed: one line per
-// window, blank lines between them while they fit.
+// Layout computes the geometry. The summary line and the search line stay
+// at the top and the footer at the bottom; between them the list scrolls:
+// window blocks (a header, then an item per pane with its info lines, a
+// spacer line between items), a blank line between blocks and before "+".
+// Compact drops the info, spacer and blank lines. Nothing is dropped to
+// make room: what does not fit is scrolled to, and ▲ / ▼ on the first and
+// last list lines say how many windows are out of view.
 func Layout(v View) Geometry {
-	g := Geometry{Width: v.Width, Height: v.Height, SummaryY: -1, SearchY: -1, PlusY: -1, ButtonX: -1}
+	g := Geometry{Width: v.Width, Height: v.Height, SummaryY: -1, SearchY: -1, PlusY: -1, ButtonX: -1, CompactX: -1, SettingsX: -1, UpY: -1, DownY: -1, PlusLine: -1}
 	g.FooterY = max(0, v.Height-footerLines)
+	g.ActY = -1
+	if from, to := v.ActivityX(); from >= 0 && v.Height >= footerLines {
+		g.ActY, g.ActFrom, g.ActTo = v.Height-1, from, to
+	}
 	f := v.filter()
 	top := 1
 	if v.Expanded() {
@@ -396,82 +427,244 @@ func Layout(v View) Geometry {
 	g.SummaryY, g.SearchY = min(g.SummaryY, g.FooterY-1), min(g.SearchY, g.FooterY-1)
 	if g.SummaryY >= 0 {
 		g.ButtonX = v.inner() - 1 - rightPad
+		if v.Expanded() {
+			// Left to right: compact, settings, collapse.
+			g.SettingsX = g.ButtonX - 2
+			g.CompactX = g.SettingsX - 2
+		}
 	}
-	if v.Expanded() && g.FooterY > top {
-		top++ // a blank under the search line, given up with the others
+	if v.Settings != nil && v.Expanded() {
+		return v.settingsLayout(g)
 	}
+	if v.Log != nil && v.Expanded() {
+		return v.logLayout(g)
+	}
+	airy := !v.Compact
 	plus := v.Search == nil
-	blocks := func(level int) ([][]piece, int) {
-		var bs [][]piece
-		t := 0
-		for k, i := range f.wins {
-			b := v.block(i, f, level)
-			bs = append(bs, b)
-			if k > 0 && level < LevelNoBlanks {
-				t++
-			}
-			t += len(b)
+	cy := 0
+	add := func(pc piece) {
+		h := RowHit(pc.row)
+		switch {
+		case pc.kind == pieceSpacer:
+			h = Hit{} // a gap, like a blank line
+		case pc.pane >= 0:
+			h = PaneHit(pc.row, pc.pane)
 		}
-		if plus {
-			if len(f.wins) > 0 && level < LevelNoBlanks {
-				t++
-			}
-			t++
+		start := pc.kind == pieceHeader || pc.kind == pieceItem
+		if pc.kind == pieceInfo && pc.pane >= 0 && len(g.Content) > 0 && g.Content[len(g.Content)-1].Hit != h {
+			start = true
 		}
-		if level >= LevelNoBlanks && v.Expanded() {
-			t-- // the blank under the search line goes too
-		}
-		return bs, t
+		g.Content = append(g.Content, Placed{Y: cy, Hit: h, Start: start})
+		g.cpieces = append(g.cpieces, pc)
+		cy++
 	}
-	avail := g.FooterY - top
-	bs, need := blocks(LevelAiry)
-	for g.Level < LevelNoPanes && need > avail {
-		g.Level++
-		bs, need = blocks(g.Level)
+	// The rail: the summary, one blank line, a window per line with no
+	// blank lines between, a blank line, "+". Expanded: a blank line
+	// under the search line and between windows, unless compact.
+	rail := !v.Expanded()
+	if rail || airy {
+		cy++
 	}
-	y := top
-	if g.Level >= LevelNoBlanks && v.Expanded() {
-		y--
-	}
-	cut := false
-	for k, b := range bs {
-		if k > 0 && g.Level < LevelNoBlanks {
-			y++
+	for k, i := range f.wins {
+		if k > 0 && airy && !rail {
+			cy++
 		}
-		if y+1 > g.FooterY {
-			cut = true
-			break
-		}
-		for _, pc := range b {
-			if y >= g.FooterY {
-				cut = true
-				break
-			}
-			h := RowHit(pc.row)
-			if pc.pane >= 0 {
-				h = PaneHit(pc.row, pc.pane)
-			}
-			start := pc.kind == pieceHeader || pc.kind == pieceItem
-			if pc.kind == pieceInfo && pc.pane >= 0 && len(g.Lines) > 0 && g.Lines[len(g.Lines)-1].Hit != h {
-				start = true
-			}
-			g.Lines = append(g.Lines, Placed{Y: y, Hit: h, Start: start})
-			g.pieces = append(g.pieces, pc)
-			y++
-		}
-		if cut {
-			break
+		for _, pc := range v.block(i, f) {
+			add(pc)
 		}
 	}
-	if plus && !cut {
-		if len(bs) > 0 && g.Level < LevelNoBlanks {
-			y++
+	if plus {
+		if len(f.wins) > 0 && (airy || rail) {
+			cy++
 		}
-		if y < g.FooterY {
-			g.PlusY = y
+		g.PlusLine = cy
+		cy++
+	}
+	g.ListTop = min(top, g.FooterY)
+	g.ListH = max(0, g.FooterY-g.ListTop)
+	g.MaxScroll = max(0, cy-g.ListH)
+	g.Scroll = min(max(v.Scroll, 0), g.MaxScroll)
+	first, last := g.Scroll, g.Scroll+g.ListH-1 // content lines shown
+	if g.ListH >= 3 {
+		if g.Scroll > 0 {
+			g.UpY = g.ListTop
+			first++
 		}
+		if g.Scroll < g.MaxScroll {
+			g.DownY = g.ListTop + g.ListH - 1
+			last--
+		}
+	}
+	for k, l := range g.Content {
+		pc := g.cpieces[k]
+		if pc.kind == pieceHeader {
+			if l.Y < first {
+				g.UpN++
+			} else if l.Y > last {
+				g.DownN++
+			}
+		}
+		if l.Y < first || l.Y > last {
+			continue
+		}
+		g.Lines = append(g.Lines, Placed{Y: g.ListTop + l.Y - g.Scroll, Hit: l.Hit, Start: l.Start})
+		g.pieces = append(g.pieces, pc)
+	}
+	if g.PlusLine >= first && g.PlusLine <= last {
+		g.PlusY = g.ListTop + g.PlusLine - g.Scroll
 	}
 	return g
+}
+
+// settingsLayout puts the settings menu in place of the search line and
+// the list: a title, a blank line, one line per setting, scrolled so the
+// cursor shows.
+func (v View) settingsLayout(g Geometry) Geometry {
+	g.SearchY = -1
+	g.ListTop = min(1, g.FooterY)
+	g.ListH = max(0, g.FooterY-g.ListTop)
+	n := len(v.Settings.Labels)
+	g.MaxScroll = max(0, 2+n-g.ListH)
+	g.Scroll = min(max(0, 2+v.Settings.Cursor+2-g.ListH), g.MaxScroll)
+	for i := 0; i < n; i++ {
+		y := g.ListTop + 2 + i - g.Scroll
+		if y < g.ListTop || y >= g.FooterY {
+			continue
+		}
+		g.Lines = append(g.Lines, Placed{Y: y, Hit: Hit{HitSetting, i, -1}, Start: true})
+		g.pieces = append(g.pieces, piece{kind: pieceSetting, row: i, pane: -1})
+	}
+	return g
+}
+
+// logLayout shows the activity log in place of the search line and the
+// list: a title, then the lines, the newest at the bottom.
+func (v View) logLayout(g Geometry) Geometry {
+	g.SearchY = -1
+	g.ListTop = min(1, g.FooterY)
+	g.ListH = max(0, g.FooterY-g.ListTop-1) // the title line
+	n := len(v.Log.Lines)
+	g.MaxScroll = max(0, n-g.ListH)
+	back := min(max(v.Log.Back, 0), g.MaxScroll)
+	g.Scroll = g.MaxScroll - back // first line shown
+	for k := 0; k < g.ListH && g.Scroll+k < n; k++ {
+		i := g.Scroll + k
+		g.Lines = append(g.Lines, Placed{Y: g.ListTop + 1 + k, Hit: Hit{}, Start: true})
+		g.pieces = append(g.pieces, piece{kind: pieceLog, row: i, pane: -1})
+	}
+	return g
+}
+
+// logLine is one activity log line: the time dim, the glyph in its
+// colour, the text.
+func (v View) logLine(i, w int) []seg {
+	at, glyph, text := splitLog(v.Log.Lines[i])
+	tw := max(0, w-1-Width(at)-1-Width(glyph)-1-rightPad)
+	return []seg{{" ", style{}}, {at, style{fg: Overlay0}}, {" ", style{}}, {glyph, style{fg: GlyphColor(glyph), bold: true}},
+		{" ", style{}}, {Truncate(sanitize(text), tw), style{fg: Subtext1}}}
+}
+
+func splitLog(l string) (at, glyph, text string) {
+	f := strings.SplitN(l, " ", 3)
+	switch len(f) {
+	case 3:
+		return f[0], f[1], f[2]
+	case 2:
+		return f[0], f[1], ""
+	}
+	return "", "", l
+}
+
+// GlyphColor is an activity glyph's colour.
+func GlyphColor(g string) string {
+	switch g {
+	case "✓":
+		return Green
+	case "⌁":
+		return Yellow
+	case "✕":
+		return Red
+	case "!":
+		return Peach
+	}
+	return Overlay0
+}
+
+// Spinner is the activity spinner's frame for spin.
+func Spinner(spin int) string {
+	const frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+	r := []rune(frames)
+	return string(r[(spin%len(r)+len(r))%len(r)])
+}
+
+// settingLine is one line of the settings menu: the label, and the value
+// right-aligned.
+func (v View) settingLine(i, w int) []seg {
+	m := v.Settings
+	if i < len(m.Headers) && m.Headers[i] {
+		return []seg{{" ", style{}}, {Truncate(sanitize(m.Labels[i]), max(0, w-1-rightPad)), style{fg: Overlay1, bold: true}}}
+	}
+	lab, val := sanitize(m.Labels[i]), sanitize(m.Values[i])
+	lst, vst := style{fg: Subtext0}, style{fg: Blue}
+	switch {
+	case i == m.Cursor:
+		lst, vst = style{fg: Text, bold: true}, style{fg: Mauve, bold: true}
+	case i == m.Hover:
+		lst = style{fg: Text}
+	}
+	if val == "off" {
+		vst.fg = Overlay0
+	}
+	vw := Width(val)
+	lw := max(0, w-3-vw-1-rightPad)
+	return []seg{{"   ", style{}}, {pad(Truncate(lab, lw), lw), lst}, {" ", style{}}, {val, vst}}
+}
+
+// Page is how far a full page scrolls: the list less two lines, so the
+// last lines of one page stay in view on the next.
+func (g Geometry) Page() int { return max(1, g.ListH-2) }
+
+// ContentY is the content line of h's first line (a window's header, a
+// pane's item), -1 when it is not laid out.
+func (g Geometry) ContentY(h Hit) int {
+	for _, l := range g.Content {
+		if l.Start && l.Hit == h {
+			return l.Y
+		}
+	}
+	return -1
+}
+
+// ScrollToShow is the scroll that shows content line y with off lines of
+// context above and below (vim's scrolloff), moving as little as possible
+// from the current scroll; the indicator lines do not count as shown.
+func (g Geometry) ScrollToShow(y, off int) int {
+	sc := g.Scroll
+	if y < 0 || g.ListH <= 0 {
+		return sc
+	}
+	n := len(g.Content)
+	if g.PlusLine >= 0 {
+		n = max(n, g.PlusLine+1)
+	}
+	for i := 0; i < 3; i++ { // the indicators come and go as it moves
+		lo, hi := sc, sc+g.ListH-1
+		if g.ListH >= 3 && sc > 0 {
+			lo++
+		}
+		if g.ListH >= 3 && sc < g.MaxScroll {
+			hi--
+		}
+		want0, want1 := max(0, y-off), y+off
+		switch {
+		case want0 < lo:
+			sc -= lo - want0
+		case want1 > hi && want0 > lo:
+			sc += min(want1-hi, want0-lo)
+		}
+		sc = min(max(sc, 0), g.MaxScroll)
+	}
+	return sc
 }
 
 const footerLines = 2 // separator + session line
@@ -484,7 +677,13 @@ const (
 	HitRow          // a window's lines, or a pane's item (Pane >= 0)
 	HitPlus
 	HitSearch
-	HitButton // the collapse / expand button
+	HitButton   // the collapse / expand button
+	HitCompact  // the compact toggle
+	HitUp       // the ▲ indicator: a page up
+	HitDown     // the ▼ indicator: a page down
+	HitSettings // the ⚙ button
+	HitSetting  // a line of the settings menu (Row: its index)
+	HitActivity // the footer's activity glyph: opens the log
 )
 
 // Hit is the result of HitTest, and a cursor stop.
@@ -512,8 +711,23 @@ func HitTest(v View, x, y int) Hit {
 
 // Hit maps a cell to what this geometry put there.
 func (g Geometry) Hit(x, y int) Hit {
-	if g.SummaryY >= 0 && y == g.SummaryY && g.ButtonX >= 0 && x >= g.ButtonX-1 && x <= g.ButtonX+1 {
+	if g.SummaryY >= 0 && y == g.SummaryY && g.ButtonX >= 0 && x >= g.ButtonX && x <= g.ButtonX+1 {
 		return Hit{HitButton, -1, -1}
+	}
+	if g.SummaryY >= 0 && y == g.SummaryY && g.CompactX >= 0 && x >= g.CompactX-1 && x <= g.CompactX {
+		return Hit{HitCompact, -1, -1}
+	}
+	if g.SummaryY >= 0 && y == g.SummaryY && g.SettingsX >= 0 && x >= g.SettingsX-1 && x <= g.SettingsX {
+		return Hit{HitSettings, -1, -1}
+	}
+	if g.UpY >= 0 && y == g.UpY {
+		return Hit{HitUp, -1, -1}
+	}
+	if g.ActY >= 0 && y == g.ActY && x >= g.ActFrom && x <= g.ActTo {
+		return Hit{HitActivity, -1, -1}
+	}
+	if g.DownY >= 0 && y == g.DownY {
+		return Hit{HitDown, -1, -1}
 	}
 	for _, l := range g.Lines {
 		if l.Y == y {
@@ -536,8 +750,8 @@ func Nav(v View) []Hit {
 	g := Layout(v)
 	f := v.filter()
 	var out []Hit
-	for k, l := range g.Lines {
-		pc := g.pieces[k]
+	for k, l := range g.Content {
+		pc := g.cpieces[k]
 		switch {
 		case pc.kind == pieceHeader && f.winMatch[pc.row]:
 			out = append(out, l.Hit)
@@ -646,10 +860,20 @@ func RenderFrame(v View) ([]string, Geometry) {
 		out[i] = blank
 	}
 	if g.SummaryY >= 0 {
-		out[g.SummaryY] = wrap(v.summaryLine(w, bg, g.ButtonX))
+		out[g.SummaryY] = wrap(v.summaryLine(w, bg, g.ButtonX, g.CompactX))
 	}
 	if g.SearchY >= 0 {
 		out[g.SearchY] = wrap(v.searchLine(w, bg))
+	}
+	if v.Settings != nil && v.Expanded() && g.Scroll < 1 && g.ListTop < g.FooterY {
+		out[g.ListTop] = wrap(line(w, bg, seg{"  " + SettingsGlyph + "  ", style{fg: Overlay1}}, seg{"settings", style{fg: Blue, bold: true}}))
+	}
+	if v.Log != nil && v.Settings == nil && v.Expanded() && g.ListTop < g.FooterY {
+		title := "activity log"
+		if len(v.Log.Lines) == 0 {
+			title = "activity log: empty"
+		}
+		out[g.ListTop] = wrap(line(w, bg, seg{"  ≣  ", style{fg: Overlay1}}, seg{title, style{fg: Blue, bold: true}}))
 	}
 	for k, l := range g.Lines {
 		pc := g.pieces[k]
@@ -665,6 +889,12 @@ func RenderFrame(v View) ([]string, Geometry) {
 			segs = v.item(pc, w)
 		case pieceInfo:
 			segs = v.info(pc)
+		case pieceSpacer:
+			segs = []seg{v.bar(pc.row, false), {"  │", style{fg: Surface2}}}
+		case pieceSetting:
+			segs = v.settingLine(pc.row, w)
+		case pieceLog:
+			segs = v.logLine(pc.row, w)
 		}
 		lbg := bg
 		if v.cursorBlock(pc) {
@@ -672,21 +902,36 @@ func RenderFrame(v View) ([]string, Geometry) {
 		}
 		out[l.Y] = wrap(line(w, lbg, segs...))
 	}
+	for _, ind := range []struct {
+		y, n  int
+		glyph string
+	}{{g.UpY, g.UpN, "▲"}, {g.DownY, g.DownN, "▼"}} {
+		if ind.y < 0 {
+			continue
+		}
+		t := ind.glyph
+		if v.Expanded() && ind.n > 0 {
+			t += " " + strconv.Itoa(ind.n) + " more"
+		}
+		out[ind.y] = wrap(line(w, bg, seg{repeat(" ", headerText-1) + t, style{fg: Overlay0}}))
+	}
 	if g.PlusY >= 0 {
 		fg := Overlay0
 		if v.HoverPlus {
 			fg = Green
 		}
-		label := "new"
+		// The rail: `+ new`; expanded: `+  new window`, its label in
+		// the header title column.
+		label, gap := "new", " "
 		if v.Expanded() {
-			label = "new window"
+			label, gap = "new window", "  "
 		}
 		out[g.PlusY] = wrap(line(w, bg,
 			seg{"  ", style{}},
 			seg{"+", style{fg: fg, bold: true}},
-			seg{"  " + label, style{fg: fg}}))
+			seg{gap + label, style{fg: fg}}))
 	}
-	if v.Search != nil && len(Nav(v)) == 0 {
+	if v.Search != nil && v.Settings == nil && len(Nav(v)) == 0 {
 		if y := g.SearchY + 2; y < g.FooterY {
 			out[y] = wrap(line(w, bg, seg{repeat(" ", headerText) + "no matches", style{fg: Overlay0}}))
 		}
@@ -698,6 +943,12 @@ func RenderFrame(v View) ([]string, Geometry) {
 // cursorBlock reports whether a line belongs to the keyboard cursor's
 // block: the whole window for a window cursor, the item for a pane cursor.
 func (v View) cursorBlock(pc piece) bool {
+	if pc.kind == pieceSetting {
+		return pc.row == v.Settings.Cursor
+	}
+	if pc.kind == pieceLog {
+		return false
+	}
 	c := v.Cursor
 	return c != nil && c.Row == pc.row && (c.Pane < 0 || c.Pane == pc.pane)
 }
@@ -728,7 +979,7 @@ func (v View) counts() (wins, busy, wait, done, idle, failed int) {
 // for you, done and not visited, idle, failed; zero counts hidden) with the
 // collapse button ‹ (expand ›) at the right. The rail shows only the
 // non-zero working and waiting counts, when they fit.
-func (v View) summaryLine(w int, bg string, bx int) string {
+func (v View) summaryLine(w int, bg string, bx, cx int) string {
 	wins, busy, wait, done, idle, failed := v.counts()
 	run, runFg := statusGlyph(StatusBusy, v.Spin)
 	type item struct {
@@ -739,11 +990,13 @@ func (v View) summaryLine(w int, bg string, bx int) string {
 	gap := "  "
 	if !v.Expanded() {
 		items = items[1:3]
-		gap = " "
 	}
 	room := w
 	if bx >= 0 {
 		room = bx - 1
+	}
+	if cx >= 0 {
+		room = cx - 1
 	}
 	segs := []seg{{" ", style{}}}
 	used := 1
@@ -752,7 +1005,7 @@ func (v View) summaryLine(w int, bg string, bx int) string {
 		if it.n == 0 && it.glyph != "≡" {
 			continue
 		}
-		s := it.glyph + strconv.Itoa(it.n)
+		s := it.glyph + " " + strconv.Itoa(it.n)
 		sep := ""
 		if used > 1 {
 			sep = gap
@@ -767,8 +1020,27 @@ func (v View) summaryLine(w int, bg string, bx int) string {
 		if it.n == 0 {
 			gfg, nfg = Overlay0, Overlay0
 		}
-		segs = append(segs, seg{sep, style{}}, seg{it.glyph, style{fg: gfg, bold: it.n > 0}}, seg{strconv.Itoa(it.n), style{fg: nfg}})
+		segs = append(segs, seg{sep, style{}}, seg{it.glyph, style{fg: gfg, bold: it.n > 0}}, seg{" " + strconv.Itoa(it.n), style{fg: nfg}})
 		used += len(sep) + Width(s)
+	}
+	if cx >= 0 {
+		// Compact (dim off, mauve on), then settings, then collapse.
+		cfg, sfg := Overlay0, Overlay0
+		switch {
+		case v.HoverCompact:
+			cfg = Sky
+		case v.Compact:
+			cfg = Mauve
+		}
+		switch {
+		case v.HoverSettings:
+			sfg = Sky
+		case v.Settings != nil:
+			sfg = Mauve
+		}
+		segs = append(segs, seg{repeat(" ", cx-used), style{}}, seg{CompactGlyph, style{fg: cfg, bold: v.Compact}},
+			seg{" ", style{}}, seg{SettingsGlyph, style{fg: sfg, bold: v.Settings != nil}})
+		used = cx + 3
 	}
 	if bx >= 0 {
 		btn := "‹"
@@ -848,6 +1120,8 @@ func (v View) header(i, w int, ctx bool) []seg {
 		name = style{fg: Overlay0}
 	}
 	n := numCell(r.Index)
+	// `▎ N  title`: the title one gap after the number column, no
+	// reserved glyph column (headers have no status glyph).
 	segs := []seg{v.bar(i, true), {n, num}, {"  ", style{}}}
 	lead := 1 + Width(n) + 2
 	if v.Edit != nil && v.Edit.Row == i && v.Edit.Pane < 0 {
@@ -857,8 +1131,18 @@ func (v View) header(i, w int, ctx bool) []seg {
 	if r.Fallback {
 		mark = "⌁"
 	}
+	if r.Naming {
+		// Being named: a dim spinner where ⌁ goes, the name dim.
+		mark, name = Spinner(v.Spin), style{fg: Overlay0}
+	}
 	nameW := max(0, w-lead-rightPad-Width(mark)-min(1, Width(mark)))
-	segs = append(segs, seg{pad(sanitize(r.Name), nameW), name})
+	var pos []int
+	if v.query() != "" {
+		if h := v.filter().winHit[i]; h != nil {
+			pos = h.NamePos[0]
+		}
+	}
+	segs = append(segs, hlSegs(r.Name, pos, nameW, name)...)
 	if mark != "" {
 		segs = append(segs, seg{" ", style{}}, seg{mark, style{fg: Surface2}})
 	}
@@ -936,24 +1220,48 @@ func (v View) item(pc piece, w int) []seg {
 	case p.Claude:
 		nameSt = style{fg: Flamingo}
 	}
-	if ws := v.words(); r.multi() && len(ws) > 0 && !matchWords(ws, p.Name, p.Branch, p.Folder) {
-		nameSt = style{fg: Overlay0}
-	}
 	segs := []seg{v.bar(pc.row, v.onBar(pc)), v.tree(pc, true), {" ", style{}}, {g, style{fg: gfg, bold: p.Status == StatusWait}}, {" ", style{}}}
 	if v.Edit != nil && v.Edit.Row == pc.row && v.Edit.Pane == j && pc.pane >= 0 {
 		return append(segs, editSegs(v.Edit, w-textCol-rightPad)...)
 	}
 	el, elFg := "", Overlay0
-	if p.Started > 0 && !v.Now.IsZero() {
+	if p.Started > 0 && !v.Now.IsZero() && !v.NoElapsed {
 		running := p.Status == StatusBusy
 		el = Elapsed(v.Now.Sub(time.Unix(p.Started, 0)), running)
 		if running {
 			elFg = Subtext1
 		}
 	}
-	gap := min(1, len(el))
-	nameW := max(0, w-textCol-rightPad-Width(el)-gap)
-	segs = append(segs, seg{pad(sanitize(text), nameW), nameSt})
+	mark := ""
+	if r.multi() && p.Fallback {
+		mark = "⌁"
+	}
+	if p.Naming {
+		// Being named: a dim spinner in the status column, or after the
+		// name when a status glyph holds the column; the name dims.
+		nameSt = style{fg: Overlay0}
+		if p.Status == StatusNone {
+			segs[3] = seg{Spinner(v.Spin), style{fg: Overlay0}}
+		} else {
+			mark = Spinner(v.Spin)
+		}
+	}
+	gap := min(1, len(el)) + min(1, len(mark))
+	nameW := max(0, w-textCol-rightPad-Width(el)-Width(mark)-gap)
+	var pos []int
+	if v.query() != "" {
+		if h := v.filter().paneHit[pc.row][j]; h != nil {
+			field := 0 // the pane's name
+			if !r.multi() {
+				field = 3 // a lone pane's label (the window's fields come first)
+			}
+			pos = h.NamePos[field]
+		}
+	}
+	segs = append(segs, hlSegs(text, pos, nameW, nameSt)...)
+	if mark != "" {
+		segs = append(segs, seg{" ", style{}}, seg{mark, style{fg: Surface2}})
+	}
 	if el != "" {
 		segs = append(segs, seg{" ", style{}}, seg{el, style{fg: elFg}})
 	}
@@ -962,7 +1270,20 @@ func (v View) item(pc piece, w int) []seg {
 
 // info is a line under an item, in its own colour.
 func (v View) info(pc piece) []seg {
-	return []seg{v.bar(pc.row, v.onBar(pc)), v.tree(pc, false), {"   ", style{}}, {pc.text, style{fg: pc.fg}}}
+	segs := []seg{v.bar(pc.row, v.onBar(pc)), v.tree(pc, false), {"   ", style{}}}
+	if h := pc.snip; h != nil {
+		// glyph, space, the line cut around its first match
+		tw := max(0, v.inner()-textCol-rightPad-2)
+		line := search.Clean(h.Snippet)
+		pos := h.SnipPos
+		if line != strings.Join(strings.Fields(h.Snippet), " ") {
+			pos = nil // redaction moved the text: no highlight
+		}
+		snip, sp := fuzzySnippet(line, pos, tw)
+		segs = append(segs, seg{h.Glyph + " ", style{fg: Overlay1}})
+		return append(segs, hlSegs(snip, sp, tw, style{fg: Overlay0})...)
+	}
+	return append(segs, seg{pc.text, style{fg: pc.fg}})
 }
 
 func border(bg string) string {
@@ -1003,11 +1324,64 @@ func (v View) footer(out []string, w int, bg string, wrap func(string) string) {
 	if h >= 2 {
 		out[h-2] = wrap(line(w, bg, seg{" " + repeat("─", w-2) + " ", style{fg: Surface0}}))
 	}
-	if v.Cursor != nil || v.Search != nil || v.Edit != nil {
+	if v.Cursor != nil || v.Search != nil || v.Edit != nil || v.Settings != nil || v.Log != nil {
+		// The activity glyph keeps its place at the right end.
+		if a, ok := v.actSeg(); ok && w > Width(a.text)+4 {
+			aw := Width(a.text)
+			hints := v.keyHints(w - aw - 1)
+			out[h-1] = wrap(line(w, bg, append(append(hints, seg{repeat(" ", max(0, w-aw-1-segsWidth(hints))), style{}}), a, seg{" ", style{}})...))
+			return
+		}
 		out[h-1] = wrap(line(w, bg, v.keyHints(w)...))
 		return
 	}
 	out[h-1] = wrap(line(w, bg, v.footerInfo(w)...))
+}
+
+// actSeg is the footer's activity glyph: the spinner (with the count of
+// running tasks above one), else the last outcome.
+func (v View) actSeg() (seg, bool) {
+	switch {
+	case v.ActRun > 1:
+		return seg{Spinner(v.Spin) + strconv.Itoa(v.ActRun), style{fg: Peach}}, true
+	case v.ActRun == 1:
+		return seg{Spinner(v.Spin), style{fg: Peach}}, true
+	case v.ActGlyph != "":
+		return seg{v.ActGlyph, style{fg: GlyphColor(v.ActGlyph), bold: v.ActGlyph != "·"}}, true
+	}
+	return seg{}, false
+}
+
+func segsWidth(ss []seg) int {
+	n := 0
+	for _, s := range ss {
+		n += Width(s.text)
+	}
+	return n
+}
+
+// ActivityX is the footer column range of the activity glyph, -1 when
+// none: the footer is drawn with it, a click there opens the log.
+func (v View) ActivityX() (from, to int) {
+	a, ok := v.actSeg()
+	if !ok || v.Height < 1 {
+		return -1, -1
+	}
+	w := v.inner()
+	var segs []seg
+	if v.Cursor != nil || v.Search != nil || v.Edit != nil || v.Settings != nil || v.Log != nil {
+		aw := Width(a.text)
+		return w - aw - 1, w - 2
+	}
+	segs = v.footerInfo(w)
+	x := 0
+	for _, s := range segs {
+		if s.text == a.text && s.st == a.st {
+			return x, x + Width(s.text) - 1
+		}
+		x += Width(s.text)
+	}
+	return -1, -1
 }
 
 // keyHints replaces the session line while the sidebar has keyboard focus,
@@ -1016,12 +1390,16 @@ func (v View) footer(out []string, w int, bg string, wrap func(string) string) {
 func (v View) keyHints(w int) []seg {
 	type hint struct{ key, label string }
 	// "/" goes first when room runs out: the search row at the top already shows it.
-	hints := []hint{{"j/k", "move"}, {"⏎", "go"}, {"r", "rename"}, {"x", "close"}, {"/", "search"}, {"esc", "back"}}
+	hints := []hint{{"j/k", "move"}, {"⏎", "go"}, {"r", "rename"}, {"x", "close"}, {"c", "compact"}, {"s", "settings"}, {"R", "refresh"}, {"L", "log"}, {"/", "search"}, {"esc", "back"}}
 	switch {
+	case v.Settings != nil:
+		hints = []hint{{"j/k", "move"}, {"⏎", "change"}, {"h/l", "cycle"}, {"esc", "close"}}
+	case v.Log != nil:
+		hints = []hint{{"j/k", "scroll"}, {"G", "newest"}, {"esc", "close"}}
 	case v.Edit != nil:
 		hints = []hint{{"⏎", "save"}, {"esc", "cancel"}}
 	case v.Search != nil:
-		hints = []hint{{"↑↓", "move"}, {"⏎", "go"}, {"esc", "clear"}}
+		hints = []hint{{"↑↓", "move"}, {"⏎", "go"}, {"tab", "next hit"}, {"esc", "clear"}}
 	}
 	width := func(hs []hint) int {
 		n := 1
@@ -1055,6 +1433,9 @@ func (v View) footerInfo(w int) []seg {
 	}
 	if v.Attention > 0 {
 		items = append(items, seg{"! " + strconv.Itoa(v.Attention), style{fg: Peach, bold: true}})
+	}
+	if a, ok := v.actSeg(); ok {
+		items = append(items, a)
 	}
 	if v.Clock != "" {
 		items = append(items, seg{v.Clock, style{fg: Overlay1}})

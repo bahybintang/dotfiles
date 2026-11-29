@@ -17,8 +17,10 @@ import (
 
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/claude"
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/ipc"
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/jobs"
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/namer"
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/notify"
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/settings"
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/tmux"
 )
 
@@ -148,7 +150,11 @@ func Main(args []string) int {
 		return 0
 	}
 	clients := notify.ParseClients(lines[1:])
+	toasts, banner := jobOn(st.Toasts, jobs.Toasts), jobOn(st.Banner, jobs.DesktopBanner)
 	cmds := Plan(event, st, in, clients, time.Now())
+	if !toasts {
+		cmds = WithoutToasts(cmds)
+	}
 	switch event {
 	case "UserPromptSubmit":
 		namedPath := namer.NamedFile(socket, pane)
@@ -171,10 +177,18 @@ func Main(args []string) int {
 			// It names this pane ("claude: <task>") and the window.
 			spawn("name", "--window", st.Window, "--claude-pane", pane)
 		}
+	case "StopFailure":
+		namer.LogActivity(namer.GlyphFail, "claude "+st.WindowName+" failed: "+string(in.ErrorType))
 	case "Stop":
-		notify.Banner(clients, "Claude · "+st.Session, "✓ "+st.WindowName+" finished")
+		namer.LogActivity("!", "claude "+st.WindowName+" finished")
+		if banner {
+			notify.Banner(clients, "Claude · "+st.Session, "✓ "+st.WindowName+" finished")
+		}
 	case "Notification":
-		notify.Banner(clients, "Claude · "+st.Session, NoticeBody(st, in))
+		namer.LogActivity("!", "claude "+st.WindowName+" needs you")
+		if banner {
+			notify.Banner(clients, "Claude · "+st.Session, NoticeBody(st, in))
+		}
 	}
 	if len(cmds) > 0 {
 		runCmds(cmds)
@@ -183,9 +197,21 @@ func Main(args []string) int {
 	return 0
 }
 
+// WithoutToasts drops the toast commands (notify.ToastCmds) from a plan:
+// the settings turned toasts off.
+func WithoutToasts(cmds []string) []string {
+	out := cmds[:0:0]
+	for _, c := range cmds {
+		if !strings.HasPrefix(c, "display-message -c ") {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 // stateFormat is what a hook reads about its pane, in one tmux call. The
 // window name is last: it may hold anything.
-const stateFormat = "#{window_id}\t#{session_name}\t#{@badge}\t#{pane_pid}\t#{@pane_badge}\t#{pane_active}\t#{@pane_status}\t#{@pane_started_at}\t#{window_name}"
+const stateFormat = "#{window_id}\t#{session_name}\t#{@badge}\t#{pane_pid}\t#{@pane_badge}\t#{pane_active}\t#{@pane_status}\t#{@pane_started_at}\t#{@tmux_sidebar_job_toasts_enabled}\t#{@tmux_sidebar_job_desktop_banner_enabled}\t#{window_name}"
 
 // State is the hook's pane and window as tmux reported them.
 type State struct {
@@ -194,16 +220,28 @@ type State struct {
 	Status, StartedAt                 string // @pane_status, @pane_started_at
 	PanePid                           int
 	PaneActive                        bool
+	// The toasts and desktop banner job switches as the sidebar mirrored
+	// them ("1", "0", or "" when no sidebar did: the settings file).
+	Toasts, Banner string
+}
+
+// jobOn reads a mirrored job switch, falling back to the settings file.
+func jobOn(mirrored, id string) bool {
+	if mirrored != "" {
+		return mirrored != "0"
+	}
+	return settings.Load().JobOn(id)
 }
 
 func parseState(l, pane string) (State, bool) {
-	f := strings.SplitN(l, "\t", 9)
-	if len(f) != 9 {
+	f := strings.SplitN(l, "\t", 11)
+	if len(f) != 11 {
 		return State{}, false
 	}
 	pid, _ := strconv.Atoi(f[3])
 	return State{Pane: pane, Window: f[0], Session: f[1], Badge: f[2], PanePid: pid,
-		PaneBadge: f[4], PaneActive: f[5] == "1", Status: f[6], StartedAt: f[7], WindowName: f[8]}, true
+		PaneBadge: f[4], PaneActive: f[5] == "1", Status: f[6], StartedAt: f[7],
+		Toasts: f[8], Banner: f[9], WindowName: f[10]}, true
 }
 
 // maxPreview bounds a prompt or reply kept in @pane_prompt (the sidebar
@@ -239,7 +277,7 @@ func injected(p string) bool {
 }
 
 // Pane options the hooks own; SessionEnd removes them all.
-var paneState = []string{"@pane_status", "@pane_attention", "@pane_wait_reason", "@pane_prompt", "@pane_prompt_source", "@pane_started_at", "@pane_badge"}
+var paneState = []string{"@pane_status", "@pane_attention", "@pane_wait_reason", "@pane_prompt", "@pane_prompt_source", "@pane_started_at", "@pane_badge", "@claude_transcript"}
 
 // Plan is the tmux commands an event runs. Pane state: running from a
 // prompt (or a tool use after a wait or an error: no hook fires when a
@@ -258,16 +296,34 @@ func Plan(event string, st State, in Input, clients []notify.Client, now time.Ti
 		}
 		return out
 	}
+	// clearName drops a model's pane name (and the namer's bookkeeping for
+	// it); a name the user typed stays.
+	clearName := "if -F -t " + pane + " '#{@pane_name_locked}' '' 'set -pu -t " + pane + " @pane_name ; set -pu -t " + pane +
+		" @pane_name_fallback ; set -pu -t " + pane + " @pane_name_key ; set -pu -t " + pane + " @pane_name_input'"
 	secs := strconv.FormatInt(now.Unix(), 10)
+	// The transcript the sidebar's search reads (SPEC §5b): its path as
+	// Claude gave it, kept while the session runs.
+	transcript := func() []string {
+		if p := strings.TrimSpace(in.TranscriptPath); p != "" && filepath.IsAbs(p) && strings.HasSuffix(p, ".jsonl") {
+			return []string{set("@claude_transcript", p)}
+		}
+		return nil
+	}
 	winWatched := notify.Watched(clients, win)
 	paneWatched := winWatched && st.PaneActive
 	var cmds []string
 	switch event {
 	case "SessionStart":
+		cmds = append(cmds, transcript()...)
 		switch in.Source {
 		case "startup", "clear", "": // "": a Claude Code too old to say
 			cmds = append(cmds, set("@pane_status", "idle"))
 			cmds = append(cmds, unset("@pane_attention", "@pane_wait_reason", "@pane_prompt", "@pane_prompt_source", "@pane_started_at", "@pane_badge")...)
+			if in.Source == "startup" {
+				// A shell pane's model name is not this session's: the
+				// first prompt names it "claude: <task>".
+				cmds = append(cmds, clearName)
+			}
 		case "resume": // a new process on an old conversation: its last prompt still says what it is about
 			cmds = append(cmds, set("@pane_status", "idle"))
 			cmds = append(cmds, unset("@pane_attention", "@pane_wait_reason", "@pane_started_at", "@pane_badge")...)
@@ -277,12 +333,13 @@ func Plan(event string, st State, in Input, clients []notify.Client, now time.Ti
 		cmds = append(cmds, unset(paneState...)...)
 		// A model's "claude: <task>" name ends with the session; a name
 		// the user typed stays.
-		cmds = append(cmds, "if -F -t "+pane+" '#{@pane_name_locked}' '' 'set -pu -t "+pane+" @pane_name'")
+		cmds = append(cmds, clearName)
 	case "UserPromptSubmit":
 		if st.Badge != "" {
 			cmds = append(cmds, "set -wu -t "+win+" @badge")
 		}
 		cmds = append(cmds, set("@pane_status", "running"), set("@pane_started_at", secs))
+		cmds = append(cmds, transcript()...)
 		cmds = append(cmds, unset("@pane_attention", "@pane_wait_reason", "@pane_badge")...)
 		p := strings.TrimSpace(in.Prompt)
 		switch {

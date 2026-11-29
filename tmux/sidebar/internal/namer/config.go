@@ -2,23 +2,17 @@ package namer
 
 import (
 	"os"
-	"path/filepath"
 	"strings"
+
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/settings"
 )
 
 // DefaultProviders is used when the config file is missing or names none.
 var DefaultProviders = []string{"claude", "local"}
 
 // ConfigPath is ~/.config/tmux-sidebar/config.toml ($XDG_CONFIG_HOME
-// respected).
-func ConfigPath() string {
-	dir := os.Getenv("XDG_CONFIG_HOME")
-	if dir == "" {
-		h, _ := os.UserHomeDir()
-		dir = filepath.Join(h, ".config")
-	}
-	return filepath.Join(dir, "tmux-sidebar", "config.toml")
-}
+// respected): the settings file (internal/settings) holds the providers.
+func ConfigPath() string { return settings.Path() }
 
 // LoadProviders reads the provider order from the config file.
 func LoadProviders(path string) []string {

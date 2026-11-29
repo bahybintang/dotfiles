@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/search"
 )
 
 var now = time.Unix(1_800_000_000, 0)
@@ -48,16 +50,18 @@ func golden(t *testing.T, name string, got, want []string) {
 
 func TestRenderExpanded(t *testing.T) {
 	golden(t, "expanded", plain(Render(sample(ExpandedWidth))), []string{
-		" ≡4  ●1  ◐1  ✓1  ○1                   ‹ ",
+		" ≡ 4  ● 1  ◐ 1  ✓ 1  ○ 1          ▤ ⚙ ‹ ",
 		"  /  search                             ",
 		"                                        ",
 		"  1  dotfiles screen unlock             ",
 		"   ├   nvim · sidebar                   ",
 		"   │   \ue0a0 sidebar-v2                     ",
+		"   │                                    ",
 		"   ├ ● claude: sidebar search      7m5s ",
 		"   │   \ue0a0 sidebar-v2                     ",
 		"   │   add a search line to the sidebar ",
 		"   │   that filters windows and panes…  ",
+		"   │                                    ",
 		"   └ ◐ claude: hook tests            2m ",
 		"       permission required              ",
 		"       run the hook tests               ",
@@ -78,8 +82,6 @@ func TestRenderExpanded(t *testing.T) {
 		"  +  new window                         ",
 		"                                        ",
 		"                                        ",
-		"                                        ",
-		"                                        ",
 		" ────────────────────────────────────── ",
 		" base                   ⚠ 2  ! 1  09:41 ",
 	})
@@ -91,7 +93,7 @@ func TestOverlayEdgeAndButton(t *testing.T) {
 	v := sample(ExpandedWidth)
 	v.Pinned, v.Collapsed = false, true
 	p := plain(Render(v))
-	if p[0] != " ≡4  ●1  ◐1  ✓1  ○1                  › │" {
+	if p[0] != " ≡ 4  ● 1  ◐ 1  ✓ 1  ○ 1         ▤ ⚙ › │" {
 		t.Errorf("overlay summary %q", p[0])
 	}
 	for i, l := range p {
@@ -103,16 +105,14 @@ func TestOverlayEdgeAndButton(t *testing.T) {
 
 func TestRenderRail(t *testing.T) {
 	golden(t, "rail", plain(Render(sample(CollapsedWidth))), []string{
-		" ●1 ◐1        › ",
+		" ● 1  ◐ 1     › ",
+		"                ",
 		"  1 ◐ dotfiles… ",
-		"                ",
 		"▎ 2 ✓ testing   ",
-		"                ",
 		" 12   zsh       ",
-		"                ",
 		" 13 ○ notes     ",
 		"                ",
-		"  +  new        ",
+		"  + new         ",
 	})
 	// Counts that do not fit are left out whole.
 	v := sample(CollapsedWidth)
@@ -126,85 +126,164 @@ func TestRenderRail(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		v.Rows = append(v.Rows, Row{Index: 20 + i, Panes: []PaneRow{{Status: StatusBusy}}})
 	}
-	if l := plain(Render(v))[0]; l != " ●10 ◐12      › " {
+	if l := plain(Render(v))[0]; l != " ● 10  ◐ 12   › " {
 		t.Errorf("rail counts %q", l)
 	}
 }
 
-// Space runs out: blank lines go first, then the info lines, then the
-// items; blocks that still do not fit are cut.
-func TestCrowdedDegradation(t *testing.T) {
-	cases := []struct {
-		h     int
-		level int
-		want  []string
-	}{
-		{29, LevelNoBlanks, []string{
-			" ≡4  ●1  ◐1  ✓1  ○1                   ‹ ",
-			"  /  search                             ",
-			"  1  dotfiles screen unlock             ",
-			"   ├   nvim · sidebar                   ",
-		}},
-		{16, LevelNoDetails, []string{
-			" ≡4  ●1  ◐1  ✓1  ○1                   ‹ ",
-			"  /  search                             ",
-			"  1  dotfiles screen unlock             ",
-			"   ├   nvim · sidebar                   ",
-			"   ├ ● claude: sidebar search      7m5s ",
-			"   └ ◐ claude: hook tests            2m ",
-			"▎ 2  testing                            ",
-			"▎    ✓ claude                           ",
-			" 12  zsh                              ⌁ ",
-			" 13  notes                              ",
-			"     ○ claude                           ",
-			"  +  new window                         ",
-		}},
-		{10, LevelNoPanes, []string{
-			" ≡4  ●1  ◐1  ✓1  ○1                   ‹ ",
-			"  /  search                             ",
-			"  1  dotfiles screen unlock             ",
-			"▎ 2  testing                            ",
-			" 12  zsh                              ⌁ ",
-			" 13  notes                              ",
-			"  +  new window                         ",
-		}},
-		{6, LevelNoPanes, []string{
-			" ≡4  ●1  ◐1  ✓1  ○1                   ‹ ",
-			"  /  search                             ",
-			"  1  dotfiles screen unlock             ",
-			"▎ 2  testing                            ",
-			" ────────────────────────────────────── ",
-		}},
-	}
-	for _, c := range cases {
-		v := sample(ExpandedWidth)
-		v.Height = c.h
-		if g := Layout(v); g.Level != c.level {
-			t.Errorf("h=%d: level %d, want %d", c.h, g.Level, c.level)
-		}
-		golden(t, fmt.Sprintf("h=%d", c.h), plain(Render(v)), c.want)
-	}
-	// The exact fit keeps the airy layout.
+// Space runs out: nothing is dropped, the list scrolls. ▲ / ▼ say how
+// many windows are out of view; the summary, search and footer stay.
+func TestScrollNotDegrade(t *testing.T) {
 	v := sample(ExpandedWidth)
-	v.Height = 30 // footer at 28: "+" on the last line before it
-	if g := Layout(v); g.Level != LevelAiry || g.PlusY != 27 {
-		t.Errorf("exact fit: level %d plus %d", g.Level, g.PlusY)
+	v.Height = 16
+	g := Layout(v)
+	if g.Scroll != 0 || g.MaxScroll != 32-16+0 || g.UpY != -1 || g.DownY != 13 || g.DownN != 3 {
+		t.Errorf("top: scroll %d max %d up %d down %d/%d", g.Scroll, g.MaxScroll, g.UpY, g.DownY, g.DownN)
 	}
-	v.Height = 29
-	if g := Layout(v); g.Level != LevelNoBlanks {
-		t.Errorf("one short: level %d", g.Level)
+	golden(t, "top", plain(Render(v)), []string{
+		" ≡ 4  ● 1  ◐ 1  ✓ 1  ○ 1          ▤ ⚙ ‹ ",
+		"  /  search                             ",
+		"                                        ",
+		"  1  dotfiles screen unlock             ",
+		"   ├   nvim · sidebar                   ",
+		"   │   \ue0a0 sidebar-v2                     ",
+		"   │                                    ",
+		"   ├ ● claude: sidebar search      7m5s ",
+		"   │   \ue0a0 sidebar-v2                     ",
+		"   │   add a search line to the sidebar ",
+		"   │   that filters windows and panes…  ",
+		"   │                                    ",
+		"   └ ◐ claude: hook tests            2m ",
+		"    ▼ 3 more                            ",
+		" ────────────────────────────────────── ",
+	})
+	v.Scroll = 13
+	golden(t, "middle", plain(Render(v)), []string{
+		" ≡ 4  ● 1  ◐ 1  ✓ 1  ○ 1          ▤ ⚙ ‹ ",
+		"  /  search                             ",
+		"    ▲ 1 more                            ",
+		"▎ 2  testing                            ",
+		"▎    ✓ claude                           ",
+		"▎      \ue0a0 master                         ",
+		"       ▷ All 42 tests pass; the flaky   ",
+		"         fixture now waits for the soc… ",
+		"                                        ",
+		" 12  zsh                              ⌁ ",
+		"       ~/infra                          ",
+		"                                        ",
+		" 13  notes                              ",
+		"    ▼                                   ",
+		" ────────────────────────────────────── ",
+	})
+	v.Scroll = 999 // clamped to the end: "+" is the last line
+	g = Layout(v)
+	if g.Scroll != g.MaxScroll || g.DownY != -1 || g.PlusY != 13 || g.UpN != 2 {
+		t.Errorf("end: scroll %d up %d/%d plus %d down %d", g.Scroll, g.UpY, g.UpN, g.PlusY, g.DownY)
 	}
-	// The rail gives up its blank lines too.
-	v = sample(CollapsedWidth)
-	v.Height = 8
-	golden(t, "rail crowded", plain(Render(v)), []string{
-		" ●1 ◐1        › ",
-		"  1 ◐ dotfiles… ",
-		"▎ 2 ✓ testing   ",
+	// 50 windows on a short pane: nothing is dropped, every one is a stop.
+	v = sample(ExpandedWidth)
+	v.Height = 12
+	for i := 0; i < 50; i++ {
+		v.Rows = append(v.Rows, Row{ID: fmt.Sprintf("@%d", 100+i), Index: 20 + i, Name: "w", Panes: []PaneRow{{ID: "%x", Branch: "main"}, {ID: "%y"}}})
+	}
+	g = Layout(v)
+	if n := len(Nav(v)); n != 7+50*3 {
+		t.Errorf("nav stops %d", n)
+	}
+	headers, infos := 0, 0
+	for k := range g.Content {
+		switch g.cpieces[k].kind {
+		case pieceHeader:
+			headers++
+		case pieceInfo:
+			infos++
+		}
+	}
+	if headers != 54 || infos < 50 {
+		t.Errorf("content: %d headers %d info lines", headers, infos)
+	}
+	// The rail scrolls too, with bare arrows.
+	r := sample(CollapsedWidth)
+	r.Height = 8
+	r.Scroll = 2
+	golden(t, "rail", plain(Render(r)), []string{
+		" ● 1  ◐ 1     › ",
+		"    ▲           ",
 		" 12   zsh       ",
 		" 13 ○ notes     ",
-		"  +  new        ",
+		"                ",
+		"  + new         ",
 	})
+}
+
+// Compact is one line per window and pane item, only when asked for.
+func TestCompact(t *testing.T) {
+	v := sample(ExpandedWidth)
+	v.Compact = true
+	golden(t, "compact", plain(Render(v)), []string{
+		" ≡ 4  ● 1  ◐ 1  ✓ 1  ○ 1          ▤ ⚙ ‹ ",
+		"  /  search                             ",
+		"  1  dotfiles screen unlock             ",
+		"   ├   nvim · sidebar                   ",
+		"   ├ ● claude: sidebar search      7m5s ",
+		"   └ ◐ claude: hook tests            2m ",
+		"▎ 2  testing                            ",
+		"▎    ✓ claude                           ",
+		" 12  zsh                              ⌁ ",
+		" 13  notes                              ",
+		"     ○ claude                           ",
+		"  +  new window                         ",
+		"                                        ",
+	})
+	if Width(CompactGlyph) != 1 {
+		t.Errorf("compact glyph is %d cells", Width(CompactGlyph))
+	}
+	g := Layout(v)
+	if h := g.Hit(g.CompactX, 0); h.Kind != HitCompact {
+		t.Errorf("compact button hit %+v at %d", h, g.CompactX)
+	}
+	if h := g.Hit(g.ButtonX, 0); h.Kind != HitButton {
+		t.Errorf("collapse button hit %+v", h)
+	}
+}
+
+// Scrolloff: the line shown with two lines of context, moving as little
+// as possible, never past either end.
+func TestScrollToShow(t *testing.T) {
+	v := sample(ExpandedWidth)
+	v.Height = 16 // 14 list lines, 32 content lines
+	g := Layout(v)
+	y := g.ContentY(RowHit(2)) // " 12  zsh" at content 20
+	if y != 20 {
+		t.Fatalf("content y %d", y)
+	}
+	sc := g.ScrollToShow(y, 2)
+	v.Scroll = sc
+	g2 := Layout(v)
+	at := -1
+	for _, l := range g2.Lines {
+		if l.Start && l.Hit == RowHit(2) {
+			at = l.Y
+		}
+	}
+	// Two context lines and the ▼ line below it.
+	if at != g2.ListTop+g2.ListH-1-1-2 {
+		t.Errorf("scroll %d puts it at %d (list %d+%d)", sc, at, g2.ListTop, g2.ListH)
+	}
+	// Already in view: no move.
+	if got := g2.ScrollToShow(g2.ContentY(RowHit(2)), 2); got != sc {
+		t.Errorf("in view moved %d -> %d", sc, got)
+	}
+	// Back to the top: 0, not past it.
+	if got := g2.ScrollToShow(1, 2); got != 0 {
+		t.Errorf("top %d", got)
+	}
+	if got := g2.ScrollToShow(len(g2.Content)+5, 2); got != g2.MaxScroll {
+		t.Errorf("end %d max %d", got, g2.MaxScroll)
+	}
+	if g2.Page() != 10 {
+		t.Errorf("page %d", g2.Page())
+	}
 }
 
 func TestStatusGlyphs(t *testing.T) {
@@ -226,7 +305,7 @@ func TestStatusGlyphs(t *testing.T) {
 		}
 		v := sample(CollapsedWidth)
 		v.Rows[2].Status = c.s
-		if l := plain(Render(v))[5]; string([]rune(l)[4]) != c.glyph {
+		if l := plain(Render(v))[4]; string([]rune(l)[4]) != c.glyph {
 			t.Errorf("rail glyph for %d: %q", c.s, l)
 		}
 	}
@@ -299,29 +378,36 @@ func TestAccentAndCursor(t *testing.T) {
 	v.Cursor = &Cursor{Row: 0, Pane: 1}
 	lines = Render(v)
 	for y := 0; y < len(lines); y++ {
-		in := y >= 6 && y <= 9 // the running Claude's item block
+		in := y >= 7 && y <= 10 // the running Claude's item block, not the spacers
 		if got := strings.Contains(lines[y], surface0); got != in {
 			t.Errorf("cursor fill on line %d = %v: %q", y, got, StripANSI(lines[y]))
 		}
 	}
 	v.Cursor = &Cursor{Row: 1, Pane: -1} // a window: its whole block
 	lines = Render(v)
-	for y := 14; y <= 18; y++ {
+	for y := 16; y <= 20; y++ {
 		if !strings.Contains(lines[y], surface0) {
 			t.Errorf("window cursor misses line %d: %q", y, StripANSI(lines[y]))
 		}
 	}
-	if strings.Contains(lines[19], surface0) || strings.Contains(lines[13], surface0) {
+	if strings.Contains(lines[21], surface0) || strings.Contains(lines[15], surface0) {
 		t.Error("window cursor spills over the blank lines")
+	}
+	v.Cursor = &Cursor{Row: 0, Pane: -1} // its spacers are the window's
+	lines = Render(v)
+	for _, y := range []int{6, 11} {
+		if !strings.Contains(lines[y], surface0) {
+			t.Errorf("window cursor misses spacer %d: %q", y, StripANSI(lines[y]))
+		}
 	}
 }
 
 func TestSearchFilters(t *testing.T) {
 	v := sample(ExpandedWidth)
-	v.Search = &Search{Query: []rune("HOOK te")}
+	v.Search = &Search{Query: []rune("hook te")}
 	golden(t, "search", plain(Render(v)), []string{
-		" ≡4  ●1  ◐1  ✓1  ○1                   ‹ ",
-		"  /  HOOK te                            ",
+		" ≡ 4  ● 1  ◐ 1  ✓ 1  ○ 1          ▤ ⚙ ‹ ",
+		"  /  hook te                            ",
 		"                                        ",
 		"  1  dotfiles screen unlock             ",
 		"   └ ◐ claude: hook tests            2m ",
@@ -360,8 +446,8 @@ func TestNavOrder(t *testing.T) {
 	if got := Nav(v); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("nav %v", got)
 	}
-	v.Height = 10 // headers only: no pane stops
-	if got := Nav(v); fmt.Sprint(got) != fmt.Sprint([]Hit{RowHit(0), RowHit(1), RowHit(2), RowHit(3)}) {
+	v.Height = 10 // short: the list scrolls, every stop stays
+	if got := Nav(v); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("crowded nav %v", got)
 	}
 }
@@ -373,9 +459,9 @@ func TestHitTest(t *testing.T) {
 	button := Hit{HitButton, -1, -1}
 	v := sample(ExpandedWidth)
 	cases := map[int]Hit{
-		1: search, 2: none, 3: RowHit(0), 4: PaneHit(0, 0), 5: PaneHit(0, 0), 6: PaneHit(0, 1), 9: PaneHit(0, 1),
-		10: PaneHit(0, 2), 12: PaneHit(0, 2), 13: none, 14: RowHit(1), 18: RowHit(1), 19: none,
-		20: RowHit(2), 21: RowHit(2), 24: RowHit(3), 27: plus, 28: none, 33: none,
+		1: search, 2: none, 3: RowHit(0), 4: PaneHit(0, 0), 5: PaneHit(0, 0), 6: none, 7: PaneHit(0, 1), 10: PaneHit(0, 1),
+		11: none, 12: PaneHit(0, 2), 14: PaneHit(0, 2), 15: none, 16: RowHit(1), 20: RowHit(1), 21: none,
+		22: RowHit(2), 23: RowHit(2), 25: RowHit(3), 29: plus, 30: none, 33: none,
 	}
 	for y, want := range cases {
 		for _, x := range []int{0, 20, 39} {
@@ -392,7 +478,7 @@ func TestHitTest(t *testing.T) {
 		t.Errorf("summary %+v", got)
 	}
 	r := sample(CollapsedWidth)
-	for y, want := range map[int]Hit{1: RowHit(0), 2: none, 3: RowHit(1), 5: RowHit(2), 9: plus} {
+	for y, want := range map[int]Hit{1: none, 2: RowHit(0), 3: RowHit(1), 4: RowHit(2), 5: RowHit(3), 6: none, 7: plus} {
 		if got := HitTest(r, 5, y); got != want {
 			t.Errorf("rail y=%d got %+v want %+v", y, got, want)
 		}
@@ -402,8 +488,8 @@ func TestHitTest(t *testing.T) {
 	}
 	// RenderFrame's geometry is the one hit-tested.
 	_, g := RenderFrame(v)
-	if g.Hit(20, 6) != PaneHit(0, 1) || g.Width != v.Width || g.Height != v.Height {
-		t.Errorf("frame geometry %+v", g.Hit(20, 6))
+	if g.Hit(20, 7) != PaneHit(0, 1) || g.Width != v.Width || g.Height != v.Height {
+		t.Errorf("frame geometry %+v", g.Hit(20, 7))
 	}
 	if !PaneHit(0, 1).IsPane() || RowHit(0).IsPane() || plus.IsPane() {
 		t.Error("IsPane")
@@ -473,8 +559,8 @@ func TestSummaryHidesZeroCounts(t *testing.T) {
 	v := View{Width: ExpandedWidth, Height: 10, Pinned: true, Session: "s",
 		Rows: []Row{{ID: "@1", Index: 1, Name: "a"}}}
 	got := plain(Render(v))[0]
-	if !strings.Contains(got, "≡1") || strings.ContainsAny(got, "●◐✓○✕") {
-		t.Errorf("summary %q: want only ≡1", got)
+	if !strings.Contains(got, "≡ 1") || strings.ContainsAny(got, "●◐✓○✕") {
+		t.Errorf("summary %q: want only ≡ 1", got)
 	}
 }
 
@@ -505,5 +591,91 @@ func TestKeyHintsFooter(t *testing.T) {
 		if Width(l) != v.Width {
 			t.Fatalf("line width %d != %d: %q", Width(l), v.Width, l)
 		}
+	}
+}
+
+// A shell pane's name from the local fallback carries the dim ⌁, a model
+// name does not.
+func TestPaneFallbackMark(t *testing.T) {
+	v := sample(ExpandedWidth)
+	v.Rows[0].Panes[0].Name, v.Rows[0].Panes[0].Fallback = "dotfiles", true
+	v.Rows[0].Panes[1].Fallback = false
+	p := plain(Render(v))
+	if p[4] != "   ├   dotfiles                       ⌁ " || p[6] != "   │                                    " {
+		t.Errorf("fallback pane %q", p[4])
+	}
+	if strings.Contains(p[7], "⌁") {
+		t.Errorf("model pane marked %q", p[7])
+	}
+}
+
+// The settings menu replaces the search line and the list; its lines are
+// hits, the ⚙ button is one.
+func TestSettingsMenu(t *testing.T) {
+	v := sample(ExpandedWidth)
+	v.Settings = &SettingsMenu{Labels: []string{"Auto-name windows", "Width", "Toasts"}, Values: []string{"on", "40", "off"}, Cursor: 1, Hover: -1}
+	golden(t, "settings", plain(Render(v)), []string{
+		" ≡ 4  ● 1  ◐ 1  ✓ 1  ○ 1          ▤ ⚙ ‹ ",
+		"  ⚙  settings                           ",
+		"                                        ",
+		"   Auto-name windows                 on ",
+		"   Width                             40 ",
+		"   Toasts                           off ",
+		"                                        ",
+	})
+	p := plain(Render(v))
+	if !strings.HasPrefix(p[len(p)-1], " j/k move  ⏎ change  esc close") {
+		t.Errorf("hints %q", p[len(p)-1])
+	}
+	g := Layout(v)
+	if h := g.Hit(10, 4); h != (Hit{HitSetting, 1, -1}) {
+		t.Errorf("setting hit %+v", h)
+	}
+	if h := g.Hit(g.SettingsX, 0); h.Kind != HitSettings || Width(SettingsGlyph) != 1 {
+		t.Errorf("gear hit %+v width %d", h, Width(SettingsGlyph))
+	}
+	// A short pane scrolls the menu to the cursor.
+	v.Height = 6
+	v.Settings.Cursor = 2
+	if g := Layout(v); g.Scroll == 0 || g.Lines[len(g.Lines)-1].Hit.Row != 2 {
+		t.Errorf("short: scroll %d lines %+v", g.Scroll, g.Lines)
+	}
+}
+
+// Content search: a word only in a pane's scrollback, command log or
+// transcript finds it, ranked by source, with one snippet line under the
+// item; the name match is highlighted, not snippeted.
+func TestContentSearch(t *testing.T) {
+	v := sample(ExpandedWidth)
+	v.Search = &Search{Query: []rune("zebra")}
+	v.SearchData = &SearchData{Pick: map[string]int{}, Panes: map[string]*search.Pane{
+		"%1": {Scrollback: []string{"compiling zebra module token=abcdef1234"}},
+		"%3": {Commands: []string{"grep -rn zebra src/"}},
+		"%5": {Transcript: []string{"fix the zebra login bug"}},
+	}}
+	p := plain(Render(v))
+	joined := strings.Join(p, "\n")
+	for _, want := range []string{"$ grep -rn zebra src/", "› fix the zebra login bug", "≡ compiling zebra module token="} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %q in\n%s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "abcdef1234") || strings.Contains(joined, "notes") || strings.Contains(joined, "testing") {
+		t.Errorf("unredacted or unmatched rows shown:\n%s", joined)
+	}
+	// Ranking: the command hit (0.6) above the transcript (0.5) above the
+	// scrollback (0.4): window 1 (pane %3) before window 12 (pane %5).
+	if i, j := strings.Index(joined, "$ grep"), strings.Index(joined, "› fix"); i < 0 || j < 0 || i > j {
+		t.Errorf("order:\n%s", joined)
+	}
+	// Tab picks the next hit of a pane.
+	v.SearchData.Panes["%3"].Commands = append(v.SearchData.Panes["%3"].Commands, "zebra deploy")
+	v.SearchData.Ver++
+	first := strings.Join(plain(Render(v)), "\n")
+	v.SearchData.Pick["%3"] = 1
+	v.SearchData.Ver++
+	second := strings.Join(plain(Render(v)), "\n")
+	if first == second {
+		t.Error("tab did not change the snippet")
 	}
 }

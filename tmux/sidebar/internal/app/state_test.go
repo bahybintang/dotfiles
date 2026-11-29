@@ -11,9 +11,9 @@ import (
 
 func snapshotLines() (w, p, c []string) {
 	return []string{
-			"@1\t1\t1\t0\t100\t30\t0\t\t\t1\tdotfiles\t.",
-			"@2\t2\t0\t1\t100\t30\t0\tdone\t1\t\tname with tabs\t.",
-			"@3\t3\t0\t0\t100\t30\t0\t\t\t\tlogs\t.",
+			"@1\t1\t1\t0\t100\t30\t0\t\t\t1\tdotfiles\t\t\t.",
+			"@2\t2\t0\t1\t100\t30\t0\tdone\t1\t\tname with tabs\t\t\t.",
+			"@3\t3\t0\t0\t100\t30\t0\t\t\t\tlogs\t\t\t.",
 		},
 		[]string{
 			"@1\t%1\t0\tspacer\t0\t0\t0\t3\t30\t0\t0\tzsh\t/" + noState + "\t.",
@@ -68,8 +68,9 @@ func TestClaudeByPaneVerifiesProcess(t *testing.T) {
 }
 
 // noState is a pane record's hook-owned fields, all empty: name, badge,
-// status, attention, wait reason, prompt, prompt source, started at.
-const noState = "\t\t\t\t\t\t\t\t"
+// status, attention, wait reason, prompt, prompt source, started at,
+// name fallback.
+const noState = "\t\t\t\t\t\t\t\t\t\t\t\t"
 
 func TestBuildRows(t *testing.T) {
 	s := snapshot()
@@ -134,7 +135,7 @@ func TestPaneStatusPrecedence(t *testing.T) {
 
 func TestPaneStateParsed(t *testing.T) {
 	w, p, c := snapshotLines()
-	p[1] = "@1\t%2\t1\t\t0\t4\t0\t96\t30\t100\t0\tclaude\t/home/u/dotfiles\tclaude: login\tdone\twaiting\t1\tpermission_prompt\tfix the login\tuser\t1800000000\t."
+	p[1] = "@1\t%2\t1\t\t0\t4\t0\t96\t30\t100\t0\tclaude\t/home/u/dotfiles\tclaude: login\tdone\twaiting\t1\tpermission_prompt\tfix the login\tuser\t1800000000\t\t\t\t\t."
 	s, err := ParseSnapshot(w, p, c)
 	if err != nil {
 		t.Fatal(err)
@@ -218,5 +219,70 @@ func TestMenuBottom(t *testing.T) {
 	}
 	if got := menuBottom(35, 8, 40); got != 35 {
 		t.Errorf("above: %d", got)
+	}
+}
+
+// A shell pane's @pane_name shows on its row, with the fallback flag.
+func TestShellPaneNameRow(t *testing.T) {
+	w, p, c := snapshotLines()
+	p[3] = "@2\t%3\t0\t\t0\t4\t0\t48\t30\t200\t0\tzsh\t/tmp\ttmp scratch\t\t\t\t\t\t\t\t1\t\t\t1\t."
+	p[4] = "@2\t%4\t1\t\t0\t53\t0\t47\t30\t300\t0\tkubectl\t/home/u\tkubectl checks\t\t\t\t\t\t\t\t\t\t\t\t."
+	s, err := ParseSnapshot(w, p, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := BuildRows(s, nil, nil, "/home/u")
+	a, b := rows[1].Panes[0], rows[1].Panes[1]
+	if a.Name != "tmp scratch" || !a.Fallback || !a.Naming || b.Name != "kubectl checks" || b.Fallback || b.Naming {
+		t.Errorf("rows %+v %+v", a, b)
+	}
+	// Without a name: the live "cmd · folder" label, no mark.
+	s.Panes[3].Name = ""
+	if pr := BuildRows(s, nil, nil, "/home/u")[1].Panes[0]; pr.Name != "zsh · tmp" || pr.Fallback {
+		t.Errorf("unnamed %+v", pr)
+	}
+}
+
+func TestParseSubscription(t *testing.T) {
+	cases := []struct {
+		args              []string
+		name, pane, value string
+		ok                bool
+	}{
+		{[]string{PaneSub, "$1", "@2", "3", "%7", ":", "/home/u/my", "dir|zsh"}, PaneSub, "%7", "/home/u/my dir|zsh", true},
+		{[]string{PaneSub, "$1", "@2", "3", "%7", "future", ":", "/x|vim"}, PaneSub, "%7", "/x|vim", true},
+		{[]string{"tmux_sidebar_click", "$1", "-", "-", "-", ":", "4"}, "tmux_sidebar_click", "-", "4", true},
+		{[]string{PaneSub, "$1", "@2", "3", "%7", ":"}, PaneSub, "%7", "", true},
+		{[]string{PaneSub, "$1"}, PaneSub, "", "", false},
+		{nil, "", "", "", false},
+	}
+	for _, c := range cases {
+		n, p, v, ok := ParseSubscription(c.args)
+		if n != c.name || p != c.pane || v != c.value || ok != c.ok {
+			t.Errorf("%q: %q %q %q %v", c.args, n, p, v, ok)
+		}
+	}
+}
+
+func TestHeadFiles(t *testing.T) {
+	d := t.TempDir()
+	os.MkdirAll(filepath.Join(d, "repo", ".git"), 0o755)
+	os.MkdirAll(filepath.Join(d, "repo", "sub"), 0o755)
+	os.MkdirAll(filepath.Join(d, "repo", ".git", "worktrees", "wt"), 0o755)
+	os.MkdirAll(filepath.Join(d, "wt"), 0o755)
+	os.WriteFile(filepath.Join(d, "wt", ".git"), []byte("gitdir: "+filepath.Join(d, "repo", ".git", "worktrees", "wt")+"\n"), 0o644)
+	os.MkdirAll(filepath.Join(d, "plain"), 0o755)
+	s := Snapshot{Panes: []Pane{
+		{ID: "%1", Path: filepath.Join(d, "repo")},
+		{ID: "%2", Path: filepath.Join(d, "repo", "sub")}, // same repo: once
+		{ID: "%3", Path: filepath.Join(d, "wt")},          // a worktree's own HEAD
+		{ID: "%4", Path: filepath.Join(d, "plain")},       // no repo
+		{ID: "%5", Path: filepath.Join(d, "repo"), Role: RoleSidebar},
+		{ID: "%6", Path: ""},
+	}}
+	got := HeadFiles(s)
+	want := []string{filepath.Join(d, "repo", ".git", "HEAD"), filepath.Join(d, "repo", ".git", "worktrees", "wt", "HEAD")}
+	if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+		t.Errorf("HeadFiles = %v, want %v", got, want)
 	}
 }

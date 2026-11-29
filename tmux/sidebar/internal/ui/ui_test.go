@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -233,7 +234,8 @@ func TestRenderWidthsStress(t *testing.T) {
 		}},
 		{Index: 1000, Name: "four digits", Panes: []PaneRow{{ID: "%4"}}},
 	}
-	for _, w := range []int{CollapsedWidth, 28, ExpandedWidth, 80} {
+	// Every width a border drag can pass through, 16..80.
+	for w := CollapsedWidth; w <= 80; w++ {
 		for _, pinned := range []bool{false, true} {
 			for _, h := range []int{3, 4, 7, 16, 40} {
 				for _, extra := range []func(*View){
@@ -242,6 +244,10 @@ func TestRenderWidthsStress(t *testing.T) {
 					func(v *View) { v.Search = &Search{Query: []rune("日本 🚀")} },
 					func(v *View) { v.Edit = &Edit{Row: 2, Pane: 0, Text: []rune("新しい名前 long name"), Cursor: 3} },
 					func(v *View) { v.Hover, v.HoverPane = 2, 2 },
+					func(v *View) { v.Compact, v.Scroll = true, 3 },
+					func(v *View) {
+						v.Settings = &SettingsMenu{Labels: []string{"Desktop banner when unfocused", "日本語の設定"}, Values: []string{"claude → local", "on"}, Hover: -1}
+					},
 				} {
 					v := View{Width: w, Height: h, Rows: rows, Session: "s", Hover: 1, HoverPane: -1, DragFrom: -1, DragTo: -1, Pinned: pinned, Now: time.Unix(5000, 0)}
 					extra(&v)
@@ -253,5 +259,20 @@ func TestRenderWidthsStress(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestParsePageKeys(t *testing.T) {
+	evs, _ := Parse([]byte("\x1b[5~\x1b[6~\x04\x15\x06\x02\x1b[<64;3;4M\x1b[<65;3;4M"))
+	var got []string
+	for _, e := range evs {
+		if e.Key != nil {
+			got = append(got, e.Key.Name)
+		} else {
+			got = append(got, fmt.Sprintf("wheel%d", e.Mouse.Wheel))
+		}
+	}
+	if fmt.Sprint(got) != "[pgup pgdn ctrl-d ctrl-u ctrl-f ctrl-b wheel-1 wheel1]" {
+		t.Errorf("%v", got)
 	}
 }

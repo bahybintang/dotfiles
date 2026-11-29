@@ -32,6 +32,8 @@ type Window struct {
 	Fallback bool
 	Locked   bool
 	Name     string
+	NameAt   int64 // @name_at: when a namer last named it (unix seconds)
+	Naming   bool  // @naming: a namer is naming it now
 }
 
 // Pane is one tmux pane of the session.
@@ -50,7 +52,13 @@ type Pane struct {
 	Cmd      string
 	Path     string
 	Name     string // @pane_name: a model or manual name
-	Badge    string // @pane_badge: "done" | "attention" | ""
+	// NameFallback: @pane_name came from the local fallback namer
+	// (@pane_name_fallback), shown with a dim ⌁.
+	NameFallback bool
+	NameAt       int64  // @pane_name_at: when a namer last named it
+	NameLocked   bool   // @pane_name_locked: the user named it
+	Naming       bool   // @naming: a namer is naming it now
+	Badge        string // @pane_badge: "done" | "attention" | ""
 	// Claude state the hooks keep in pane options.
 	State     string // @pane_status: running | waiting | idle | error
 	Attention bool   // @pane_attention
@@ -84,8 +92,8 @@ type Snapshot struct {
 const (
 	clean        = "s/[[#:cntrl#:]]/ /:"
 	cleanPath    = "#{?#{==:#{s/[[#:cntrl#:]]//:pane_current_path},#{pane_current_path}},#{pane_current_path},}"
-	windowFormat = "#{window_id}\t#{window_index}\t#{window_active}\t#{window_last_flag}\t#{window_width}\t#{window_height}\t#{window_zoomed_flag}\t#{" + clean + "@badge}\t#{@name_fallback}\t#{@name_locked}\t#{" + clean + "window_name}\t."
-	paneFormat   = "#{window_id}\t#{pane_id}\t#{pane_active}\t#{" + clean + "@tmux_sidebar_role}\t#{pane_floating_flag}\t#{pane_left}\t#{pane_top}\t#{pane_width}\t#{pane_height}\t#{pane_pid}\t#{pane_dead}\t#{" + clean + "pane_current_command}\t" + cleanPath + "\t#{" + clean + "@pane_name}\t#{" + clean + "@pane_badge}\t#{" + clean + "@pane_status}\t#{@pane_attention}\t#{" + clean + "@pane_wait_reason}\t#{" + clean + "@pane_prompt}\t#{" + clean + "@pane_prompt_source}\t#{" + clean + "@pane_started_at}\t."
+	windowFormat = "#{window_id}\t#{window_index}\t#{window_active}\t#{window_last_flag}\t#{window_width}\t#{window_height}\t#{window_zoomed_flag}\t#{" + clean + "@badge}\t#{@name_fallback}\t#{@name_locked}\t#{" + clean + "window_name}\t#{@name_at}\t#{@naming}\t."
+	paneFormat   = "#{window_id}\t#{pane_id}\t#{pane_active}\t#{" + clean + "@tmux_sidebar_role}\t#{pane_floating_flag}\t#{pane_left}\t#{pane_top}\t#{pane_width}\t#{pane_height}\t#{pane_pid}\t#{pane_dead}\t#{" + clean + "pane_current_command}\t" + cleanPath + "\t#{" + clean + "@pane_name}\t#{" + clean + "@pane_badge}\t#{" + clean + "@pane_status}\t#{@pane_attention}\t#{" + clean + "@pane_wait_reason}\t#{" + clean + "@pane_prompt}\t#{" + clean + "@pane_prompt_source}\t#{" + clean + "@pane_started_at}\t#{@pane_name_fallback}\t#{@pane_name_at}\t#{@pane_name_locked}\t#{@naming}\t."
 	clientFormat = "#{" + clean + "client_name}\t#{client_control_mode}\t#{" + clean + "client_flags}\t#{window_id}\t."
 )
 
@@ -106,18 +114,18 @@ func fields(kind, l string, n int) ([]string, error) {
 func ParseSnapshot(windows, panes, clients []string) (Snapshot, error) {
 	var s Snapshot
 	for _, l := range windows {
-		f, err := fields("window", l, 11)
+		f, err := fields("window", l, 13)
 		if err != nil {
 			return Snapshot{}, err
 		}
 		s.Windows = append(s.Windows, Window{
 			ID: f[0], Index: atoi(f[1]), Active: f[2] == "1", Last: f[3] == "1",
 			Width: atoi(f[4]), Height: atoi(f[5]), Zoomed: f[6] == "1",
-			Badge: f[7], Fallback: f[8] == "1", Locked: f[9] == "1", Name: f[10],
+			Badge: f[7], Fallback: f[8] == "1", Locked: f[9] == "1", Name: f[10], NameAt: int64(atoi(f[11])), Naming: f[12] == "1",
 		})
 	}
 	for _, l := range panes {
-		f, err := fields("pane", l, 21)
+		f, err := fields("pane", l, 25)
 		if err != nil {
 			return Snapshot{}, err
 		}
@@ -127,6 +135,7 @@ func ParseSnapshot(windows, panes, clients []string) (Snapshot, error) {
 			Pid: atoi(f[9]), Dead: f[10] == "1", Cmd: f[11], Path: f[12],
 			Name: f[13], Badge: f[14], State: f[15], Attention: f[16] == "1", Reason: f[17],
 			Prompt: f[18], Response: f[19] == "response", Started: int64(atoi(f[20])),
+			NameFallback: f[21] == "1", NameAt: int64(atoi(f[22])), NameLocked: f[23] == "1", Naming: f[24] == "1",
 		})
 	}
 	for _, l := range clients {
@@ -279,7 +288,7 @@ func ClaudeByPane(s Snapshot, sessions []claude.Session, ppid func(int) int) map
 func BuildRows(s Snapshot, byPane map[string][]claude.Session, lastActive map[string]string, home string) []ui.Row {
 	rows := make([]ui.Row, 0, len(s.Windows))
 	for _, w := range s.Windows {
-		r := ui.Row{ID: w.ID, Index: w.Index, Name: w.Name, Active: w.Active, Fallback: w.Fallback}
+		r := ui.Row{ID: w.ID, Index: w.Index, Name: w.Name, Active: w.Active, Fallback: w.Fallback, Naming: w.Naming}
 		users := s.UserPanes(w.ID)
 		cur := currentPane(users, lastActive[w.ID])
 		// A window badge no pane carries (an older hook, or a single pane)
@@ -307,7 +316,7 @@ func BuildRows(s Snapshot, byPane map[string][]claude.Session, lastActive map[st
 			pr := ui.PaneRow{
 				ID: p.ID, Name: PaneName(p, cs, home), Label: paneLabel(p, cs),
 				Status: PaneStatus(p, badge, cs), Active: cur != nil && cur.ID == p.ID,
-				Claude: len(cs) > 0,
+				Claude: len(cs) > 0, Fallback: p.Name != "" && p.NameFallback, Naming: p.Naming,
 			}
 			pr.Branch, pr.Folder = Detail(p.Path, home)
 			if pr.Claude {
@@ -462,33 +471,46 @@ func Detail(path, home string) (branch, folder string) {
 // GitBranch reads the branch of the repository containing dir without
 // running git: .git/HEAD, following a "gitdir:" file for worktrees.
 func GitBranch(dir string) string {
+	head := GitHead(dir)
+	if head == "" {
+		return ""
+	}
+	b, err := os.ReadFile(head)
+	if err != nil {
+		return ""
+	}
+	h := strings.TrimSpace(string(b))
+	if ref, ok := strings.CutPrefix(h, "ref: refs/heads/"); ok {
+		return ref
+	}
+	if len(h) >= 7 {
+		return h[:7]
+	}
+	return h
+}
+
+// GitHead is the HEAD file of the repository dir is in, "" outside one:
+// <repo>/.git/HEAD, or for a worktree (a .git file "gitdir: <dir>") that
+// worktree's own HEAD. Only stat and one small read, no git process.
+func GitHead(dir string) string {
+	if dir == "" {
+		return ""
+	}
 	for d := dir; ; {
 		g := filepath.Join(d, ".git")
 		if st, err := os.Stat(g); err == nil {
-			head := filepath.Join(g, "HEAD")
-			if !st.IsDir() {
-				b, err := os.ReadFile(g)
-				if err != nil {
-					return ""
-				}
-				gd := strings.TrimSpace(strings.TrimPrefix(string(b), "gitdir:"))
-				if !filepath.IsAbs(gd) {
-					gd = filepath.Join(d, gd)
-				}
-				head = filepath.Join(gd, "HEAD")
+			if st.IsDir() {
+				return filepath.Join(g, "HEAD")
 			}
-			b, err := os.ReadFile(head)
+			b, err := os.ReadFile(g)
 			if err != nil {
 				return ""
 			}
-			h := strings.TrimSpace(string(b))
-			if ref, ok := strings.CutPrefix(h, "ref: refs/heads/"); ok {
-				return ref
+			gd := strings.TrimSpace(strings.TrimPrefix(string(b), "gitdir:"))
+			if !filepath.IsAbs(gd) {
+				gd = filepath.Join(d, gd)
 			}
-			if len(h) >= 7 {
-				return h[:7]
-			}
-			return h
+			return filepath.Join(gd, "HEAD")
 		}
 		parent := filepath.Dir(d)
 		if parent == d {
@@ -496,6 +518,53 @@ func GitBranch(dir string) string {
 		}
 		d = parent
 	}
+}
+
+// HeadFiles are the HEAD files of the repositories the user panes are in,
+// each once: what the sidebar watches for branch switches.
+func HeadFiles(s Snapshot) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, p := range s.Panes {
+		if p.Role != "" || p.Dead {
+			continue
+		}
+		if h := GitHead(p.Path); h != "" && !seen[h] {
+			seen[h] = true
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// PaneSub is the control-mode subscription to every pane's folder and
+// command: tmux sends %subscription-changed when one changes (checked
+// once a second), the only signal for a cd.
+const PaneSub = "tmux_sidebar_panes"
+
+// ParseSubscription reads a %subscription-changed notification's
+// arguments ("name $s @w idx %p ... : value"): the subscription's name,
+// its pane ("" or "-" when not for a pane) and value (fields joined by one
+// space).
+func ParseSubscription(args []string) (name, pane, value string, ok bool) {
+	if len(args) == 0 {
+		return "", "", "", false
+	}
+	name = args[0]
+	colon := -1
+	for i, a := range args {
+		if a == ":" {
+			colon = i
+			break
+		}
+	}
+	if colon < 0 {
+		return name, "", "", false
+	}
+	if colon > 4 {
+		pane = args[4]
+	}
+	return name, pane, strings.Join(args[colon+1:], " "), true
 }
 
 // BusyPanes is the set of user panes whose Claude session is working.

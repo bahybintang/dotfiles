@@ -12,7 +12,12 @@ import (
 	"time"
 
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/claude"
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/headwatch"
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/ipc"
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/jobs"
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/namer"
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/search"
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/settings"
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/tmux"
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/ui"
 )
@@ -57,6 +62,7 @@ type Sidebar struct {
 	sock           *ipc.Conn
 	sockPath       string
 	watcher        *claude.Watcher
+	heads          *headwatch.Watcher // HEAD files of the repos shown: branch switches
 	stale          *claude.StaleChecker
 	home           string
 
@@ -87,20 +93,60 @@ type Sidebar struct {
 	hoverPlus        bool
 	hoverSearch      bool
 	hoverButton      bool
-	pressed          *press
-	dragTo           int
-	lastClick        click
-	edit             *ui.Edit
-	editWin          string
-	editPane         string // pane id when the edit renames a pane
-	editReturn       bool   // the edit came from a key binding: give focus back after
-	flash            string
-	menuReq          *menuReq
-	menuOpen         bool // a menu may be on screen: do not collapse under it
-	menuAt           time.Time
-	spin             int
-	clickSeq         string // last @tmux_sidebar_click seen; "" before the first report
-	clickSeen        bool
+	hoverCompact     bool
+	// scroll is the list's first content line; scrolledAt is when the user
+	// last scrolled it (wheel, page keys, ▲ / ▼): following the active
+	// window waits until that is scrollFollowAfter old.
+	scroll     int
+	scrolledAt time.Time
+	compact    bool   // @tmux_sidebar_compact: one line per item
+	followWin  string // the active window the list last scrolled to
+
+	cfg           settings.Settings // the settings file, read at start
+	setOpen       bool              // the settings menu replaces the list
+	setCur        int               // its cursor line
+	settingHover  int               // its line under the pointer, -1 none
+	hoverSettings bool              // the ⚙ button
+	lastRefresh   time.Time         // the last periodic re-name started
+
+	// A border drag in progress (drag.go): the live width is not taken
+	// from @tmux_sidebar_width until it settles.
+	dragging bool
+	dragT    *time.Timer
+	dragC    chan struct{}
+	winW     map[string]int // each window's width at the last sync
+	spW      map[string]int // each window's spacer width at the last sync
+
+	// Activity (activity.go): the footer glyph, the log view, the job
+	// registry.
+	ind      indicator
+	actC     chan struct{} // an outcome expired: redraw
+	actWatch *headwatch.Watcher
+	logOff   int64 // activity.log read up to here
+	logOpen  bool
+	logBack  int // log view: lines up from the newest
+	logLines []string
+	reg      *jobs.Registry
+
+	// Content search (searchdata.go).
+	sdata       *ui.SearchData
+	transcripts map[string]*search.Transcript
+	searchT     *time.Ticker
+	lastCapture time.Duration
+	pressed     *press
+	dragTo      int
+	lastClick   click
+	edit        *ui.Edit
+	editWin     string
+	editPane    string // pane id when the edit renames a pane
+	editReturn  bool   // the edit came from a key binding: give focus back after
+	flash       string
+	menuReq     *menuReq
+	menuOpen    bool // a menu may be on screen: do not collapse under it
+	menuAt      time.Time
+	spin        int
+	clickSeq    string // last @tmux_sidebar_click seen; "" before the first report
+	clickSeen   bool
 
 	// Keyboard mode: the sidebar has tmux's focus and keeps the overlay
 	// open, with a cursor (curWin, and curPane on a pane row).
@@ -120,6 +166,8 @@ type Sidebar struct {
 	minuteC   chan struct{}
 	resolvedC chan struct{}
 	focusC    chan struct{}
+	paneSubC  chan struct{} // a pane's folder or command changed (debounced)
+	paneSubT  *time.Timer
 	collapseT *time.Timer
 	flashT    *time.Timer
 	spinT     *time.Ticker
@@ -145,6 +193,9 @@ func RunUI(args []string) int {
 		minuteC:    make(chan struct{}, 1),
 		resolvedC:  make(chan struct{}, 1),
 		focusC:     make(chan struct{}, 1),
+		paneSubC:   make(chan struct{}, 1),
+		dragC:      make(chan struct{}, 1),
+		actC:       make(chan struct{}, 1),
 	}
 	if _, err := tmux.ResolveSocket(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -192,6 +243,15 @@ func (s *Sidebar) run() (code int) {
 	if w, err := claude.Watch(claude.Dir()); err == nil {
 		s.watcher = w
 	}
+	if w, err := headwatch.New(); err == nil {
+		s.heads = w
+	}
+	namer.CapActivity()
+	s.logOff = namer.ActivitySize()
+	if w, err := headwatch.New(); err == nil {
+		s.actWatch = w
+		w.Set([]string{namer.ActivityPath()})
+	}
 	s.init()
 
 	inputC := make(chan []byte, 16)
@@ -223,9 +283,15 @@ func (s *Sidebar) run() (code int) {
 	}
 	sigC := make(chan os.Signal, 4)
 	signal.Notify(sigC, syscall.SIGWINCH, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)
-	var watchC chan struct{}
+	var watchC, headC, actWatchC chan struct{}
+	if s.actWatch != nil {
+		actWatchC = s.actWatch.C
+	}
 	if s.watcher != nil {
 		watchC = s.watcher.C
+	}
+	if s.heads != nil {
+		headC = s.heads.C
 	}
 	s.scheduleMinute()
 	var rest []byte
@@ -234,9 +300,12 @@ func (s *Sidebar) run() (code int) {
 	s.sync()
 	s.render()
 	for !s.quit {
-		var spinC <-chan time.Time
+		var spinC, searchC <-chan time.Time
 		if s.spinT != nil {
 			spinC = s.spinT.C
+		}
+		if s.searchT != nil {
+			searchC = s.searchT.C
 		}
 		dirty := false
 		select {
@@ -276,6 +345,18 @@ func (s *Sidebar) run() (code int) {
 			}
 		case <-watchC:
 			s.reloadClaude()
+		case <-headC:
+			s.buildRows() // a branch switch: the rows read HEAD again
+		case <-actWatchC:
+			s.readActivity()
+		case <-s.actC:
+			// an outcome expired: the redraw below drops it
+		case <-s.dragC:
+			s.onDragSettled()
+			dirty = true
+		case <-s.paneSubC:
+			s.paneSubT = nil
+			dirty = true
 		case <-s.resolvedC:
 			s.staleN = s.stale.Count(s.sessions, nil)
 		case <-s.collapseC:
@@ -287,6 +368,10 @@ func (s *Sidebar) run() (code int) {
 		case <-s.minuteC:
 			s.onMinute()
 			s.scheduleMinute()
+		case <-searchC:
+			if s.search != nil {
+				s.loadSearch()
+			}
 		case <-spinC:
 			s.spin++
 		}
@@ -339,6 +424,20 @@ func (s *Sidebar) init() {
 		s.sessName = out[0][0]
 	}
 	s.borderSync = len(out) > 1 && len(out[1]) > 0 && out[1][0] != ""
+	// The settings file is the source of truth: its keys go to the tmux
+	// options the other processes and the next reload read.
+	cfg, has := settings.LoadHas()
+	s.cfg = cfg
+	cmds := cfg.TmuxCmds(has)
+	if cfg.StartCollapsed {
+		cmds = append(cmds, "set -g @tmux_sidebar_collapsed 1")
+	}
+	if len(cmds) > 0 {
+		s.tm.Run(cmds...)
+	}
+	// Every pane's folder and command (a cd fires no other event), while
+	// its job is on.
+	s.applyWatch()
 	if o, err := s.tm.Run(optsCmd(s.sid)); err == nil && len(o) > 0 {
 		s.applyOpts(o[0])
 	}
@@ -393,12 +492,54 @@ func (s *Sidebar) onMinute() {
 	if runtime.GOOS == "linux" {
 		s.reloadClaude() // no pid-exit events there
 	}
-	s.staleN = s.stale.Count(s.sessions, func() { signal1(s.resolvedC) })
-	// tmux-continuum autosaves from a #() in status-right, which never runs
-	// with the status bar off. Its script throttles itself.
-	cs := s.home + "/.tmux/plugins/tmux-continuum/scripts/continuum_save.sh"
-	if st, err := os.Stat(cs); err == nil && st.Mode()&0o111 != 0 {
-		s.tm.Run("run -b " + tmux.Quote(tmux.EscapeFormat(tmux.ShellQuote(cs))))
+	if s.reg == nil {
+		s.reg = s.newRegistry()
+	}
+	s.reg.Tick(time.Now())
+}
+
+// newRegistry attaches the sidebar's periodic jobs (internal/jobs) to
+// their work. The registry checks each job's switch and interval.
+func (s *Sidebar) newRegistry() *jobs.Registry {
+	r := jobs.NewRegistry(func() map[string]jobs.Conf { return s.cfg.Jobs }, s.act)
+	r.Handle(jobs.NameRefresh, func(now time.Time, c jobs.Conf, budget bool) jobs.Result {
+		return s.maybeRefresh(now, c.Every, budget)
+	})
+	r.Handle(jobs.StaleCheck, func(time.Time, jobs.Conf, bool) jobs.Result {
+		s.staleN = s.stale.Count(s.sessions, func() { signal1(s.resolvedC) })
+		return jobs.Result{}
+	})
+	r.Handle(jobs.ContinuumSave, func(time.Time, jobs.Conf, bool) jobs.Result {
+		// tmux-continuum autosaves from a #() in status-right, which never
+		// runs with the status bar off. Its script throttles itself.
+		cs := s.home + "/.tmux/plugins/tmux-continuum/scripts/continuum_save.sh"
+		if st, err := os.Stat(cs); err == nil && st.Mode()&0o111 != 0 {
+			s.tm.Run("run -b " + tmux.Quote(tmux.EscapeFormat(tmux.ShellQuote(cs))))
+		}
+		return jobs.Result{}
+	})
+	r.Handle(jobs.Clock, func(time.Time, jobs.Conf, bool) jobs.Result { return jobs.Result{} }) // the loop redraws after the tick
+	r.Handle(jobs.LogTrim, func(time.Time, jobs.Conf, bool) jobs.Result {
+		namer.CapActivity()
+		s.logOff = namer.ActivitySize()
+		return jobs.Result{}
+	})
+	return r
+}
+
+// applyWatch turns the folder/command subscription and the HEAD watches on
+// or off with their job switch.
+func (s *Sidebar) applyWatch() {
+	if s.cfg.JobOn(jobs.CwdBranchWatch) {
+		s.tm.Run("refresh-client -B " + tmux.Quote(PaneSub+":%*:#{pane_current_path}|#{pane_current_command}"))
+		if s.heads != nil {
+			s.heads.Set(HeadFiles(s.snap))
+		}
+		return
+	}
+	s.tm.Run("refresh-client -B " + PaneSub)
+	if s.heads != nil {
+		s.heads.Set(nil)
 	}
 }
 
@@ -429,6 +570,10 @@ func (s *Sidebar) onEvent(ev tmux.Event) bool {
 		return false
 	case "subscription-changed":
 		// %subscription-changed name $s @w idx %p ... : value
+		if len(ev.Args) > 0 && ev.Args[0] == PaneSub {
+			s.onPaneSub()
+			return false
+		}
 		if len(ev.Args) == 0 || ev.Args[0] != clickSub {
 			return false
 		}
@@ -460,6 +605,17 @@ func (s *Sidebar) onEvent(ev tmux.Event) bool {
 		}
 	}
 	return true
+}
+
+// paneSubDelay coalesces the pane subscription's reports: tmux sends one
+// per changed pane, and a cd in several panes at once is one reload.
+const paneSubDelay = 200 * time.Millisecond
+
+// onPaneSub schedules a reload for a changed pane folder or command.
+func (s *Sidebar) onPaneSub() {
+	if s.paneSubT == nil {
+		s.paneSubT = time.AfterFunc(paneSubDelay, func() { signal1(s.paneSubC) })
+	}
 }
 
 // onOutsideClick handles a new @tmux_sidebar_click value: the user
@@ -521,12 +677,19 @@ func (s *Sidebar) sync() {
 		if !s.reload() {
 			return
 		}
+		if i == 0 {
+			s.adoptDrag()
+		}
 		if !s.reconcile() {
 			break
 		}
 	}
 	s.buildRows()
 	s.dropVanished()
+	s.followActive()
+	if s.heads != nil && s.cfg.JobOn(jobs.CwdBranchWatch) {
+		s.heads.Set(HeadFiles(s.snap))
+	}
 }
 
 // dropVanished ends an edit whose window or pane is gone, as Esc would,
@@ -582,9 +745,10 @@ func (s *Sidebar) reload() bool {
 	return true
 }
 
-// optsCmd reads the global sidebar options: collapsed, and the width.
+// optsCmd reads the global sidebar options: collapsed, the width, and
+// compact.
 func optsCmd(sid string) string {
-	return "display -p -t " + sid + " '#{@tmux_sidebar_collapsed}\t#{@tmux_sidebar_width}'"
+	return "display -p -t " + sid + " '#{@tmux_sidebar_collapsed}\t#{@tmux_sidebar_width}\t#{@tmux_sidebar_compact}'"
 }
 
 // Expanded width bounds for @tmux_sidebar_width.
@@ -609,8 +773,12 @@ func (s *Sidebar) applyOpts(lines []string) {
 	if len(lines) > 0 {
 		l = lines[0]
 	}
-	collapsed, width, _ := strings.Cut(l, "\t")
-	s.expW = ExpandedWidth(width)
+	collapsed, rest, _ := strings.Cut(l, "\t")
+	width, compact, _ := strings.Cut(rest, "\t")
+	if !s.dragging {
+		s.expW = ExpandedWidth(width)
+	}
+	s.compact = compact == "1"
 	pinned := collapsed != "1"
 	if pinned != s.pinned {
 		s.pinned = pinned
@@ -623,12 +791,216 @@ func (s *Sidebar) applyOpts(lines []string) {
 func (s *Sidebar) toggleCollapsed() {
 	s.pinned = !s.pinned
 	s.expanded = s.pinned || s.kbd
+	var err error
 	if s.pinned {
-		s.tm.Run("set -gu @tmux_sidebar_collapsed")
+		_, err = s.tm.Run("set -gu @tmux_sidebar_collapsed")
 	} else {
-		s.tm.Run("set -g @tmux_sidebar_collapsed 1")
+		_, err = s.tm.Run("set -g @tmux_sidebar_collapsed 1")
 		s.hover, s.hoverPane = -1, -1
 	}
+	switch {
+	case err != nil:
+		s.act(namer.GlyphFail, "collapse: "+err.Error())
+	case s.pinned:
+		s.act(namer.GlyphDone, "expanded")
+	default:
+		s.act(namer.GlyphDone, "collapsed")
+	}
+}
+
+// toggleCompact is c and the ▤ button: one line per item, or the full
+// view. The choice is a global option, like collapsed.
+func (s *Sidebar) toggleCompact() {
+	s.compact = !s.compact
+	if s.compact {
+		s.tm.Run("set -g @tmux_sidebar_compact 1")
+	} else {
+		s.tm.Run("set -gu @tmux_sidebar_compact")
+	}
+	s.cfg.Compact = s.compact
+	if err := s.cfg.Save(); err != nil {
+		s.act(namer.GlyphFail, "settings not saved: "+err.Error())
+	} else if s.compact {
+		s.act(namer.GlyphDone, "compact on")
+	} else {
+		s.act(namer.GlyphDone, "compact off")
+	}
+	s.revealCursor()
+}
+
+// saveSettings writes the settings file; a failure is logged, the change
+// still holds for this run.
+func (s *Sidebar) saveSettings() {
+	if err := s.cfg.Save(); err != nil {
+		logf("settings: %v", err)
+	}
+}
+
+// openSettings shows the settings menu in place of the list.
+func (s *Sidebar) openSettings() {
+	s.enterKbd()
+	s.cfg = settings.Load()                           // another sidebar may have changed it
+	s.setOpen, s.setCur, s.settingHover = true, 1, -1 // the first row under the heading
+	s.search, s.edit, s.logOpen = nil, nil, false
+}
+
+// changeSetting changes menu row i by dir: saves, mirrors it into tmux
+// and applies it here. An action row runs its action.
+func (s *Sidebar) changeSetting(i, dir int) {
+	rows := settings.Rows()
+	if i < 0 || i >= len(rows) || rows[i].Header() {
+		return
+	}
+	key := rows[i].Key
+	switch key {
+	case settings.ActionRefreshAll:
+		s.refreshAll()
+		return
+	case settings.ActionLog:
+		s.openLog()
+		return
+	}
+	before := s.cfg.Display(key)
+	s.cfg.Cycle(key, dir)
+	after := s.cfg.Display(key)
+	if after == before {
+		return
+	}
+	if err := s.cfg.Save(); err != nil {
+		s.act(namer.GlyphFail, "settings not saved: "+err.Error())
+	} else {
+		s.act(namer.GlyphDone, strings.TrimSpace(rows[i].Label)+": "+after)
+	}
+	s.tm.Run(s.cfg.TmuxCmds(map[string]bool{settings.MirrorKey(key): true})...)
+	switch key {
+	case "compact":
+		s.compact = s.cfg.Compact
+	case "width":
+		s.expW = ExpandedWidth(strconv.Itoa(s.cfg.Width))
+	case "job:" + jobs.CwdBranchWatch:
+		s.applyWatch()
+	}
+}
+
+// settingsKey is a key while the settings menu is open; the cursor skips
+// section headings.
+func (s *Sidebar) settingsKey(k ui.Key) bool {
+	r := rune(0)
+	if k.Name == "" {
+		r = k.Rune
+	}
+	rows := settings.Rows()
+	move := func(from, d int) int {
+		for i := from + d; i >= 0 && i < len(rows); i += d {
+			if !rows[i].Header() {
+				return i
+			}
+		}
+		return from
+	}
+	switch {
+	case k.Name == "down" || k.Name == "ctrl-n" || r == 'j':
+		s.setCur = move(s.setCur, 1)
+	case k.Name == "up" || k.Name == "ctrl-p" || r == 'k':
+		s.setCur = move(s.setCur, -1)
+	case r == 'g':
+		s.setCur = move(-1, 1)
+	case r == 'G':
+		s.setCur = move(len(rows), -1)
+	case k.Name == "enter" || r == ' ' || r == 'l' || k.Name == "right":
+		s.changeSetting(s.setCur, 1)
+	case r == 'h' || k.Name == "left":
+		s.changeSetting(s.setCur, -1)
+	case k.Name == "esc" || k.Name == "ctrl-c" || r == 's' || r == 'q':
+		s.setOpen = false
+	default:
+		return false
+	}
+	return true
+}
+
+// scrollOff is how many lines of context the cursor keeps (vim's
+// scrolloff), and scrollFollowAfter how long a user's scroll holds the
+// list before it follows the active window again.
+const (
+	scrollOff         = 2
+	scrollFollowAfter = 5 * time.Second
+	wheelLines        = 3
+)
+
+// layout is the geometry of the view about to be drawn.
+func (s *Sidebar) layout() ui.Geometry { return ui.Layout(s.view()) }
+
+// scrollBy scrolls the list by d lines, clamped, as the user's scroll.
+func (s *Sidebar) scrollBy(d int) {
+	g := s.layout()
+	s.scroll = min(max(g.Scroll+d, 0), g.MaxScroll)
+	s.scrolledAt = time.Now()
+}
+
+// reveal scrolls the list so h shows with scrollOff lines around it.
+func (s *Sidebar) reveal(h ui.Hit) {
+	g := s.layout()
+	if y := g.ContentY(h); y >= 0 {
+		s.scroll = g.ScrollToShow(y, scrollOff)
+	}
+}
+
+// revealCursor keeps the keyboard cursor in view.
+func (s *Sidebar) revealCursor() {
+	if h, ok := s.cursorHit(); ok {
+		s.reveal(h)
+	}
+}
+
+// followActive scrolls to the active window when it changes (a click, a
+// follow, prefix+N), unless the user scrolled the list just now.
+func (s *Sidebar) followActive() {
+	for i, r := range s.rows {
+		if !r.Active || r.ID == s.followWin {
+			continue
+		}
+		s.followWin = r.ID
+		if time.Since(s.scrolledAt) >= scrollFollowAfter {
+			s.reveal(ui.RowHit(i))
+		}
+	}
+}
+
+// pageMove scrolls by d lines and takes the cursor along: to the stop
+// nearest the line it was on, d lines further.
+func (s *Sidebar) pageMove(d int) {
+	v := s.view()
+	g := ui.Layout(v)
+	nav := ui.Nav(v)
+	if len(nav) == 0 {
+		return
+	}
+	from := g.Scroll
+	if v.Cursor != nil {
+		from = g.ContentY(ui.Hit{Kind: ui.HitRow, Row: v.Cursor.Row, Pane: v.Cursor.Pane})
+	}
+	s.scroll = min(max(g.Scroll+d, 0), g.MaxScroll)
+	s.scrolledAt = time.Now()
+	target := from + d
+	pick := nav[0]
+	if d > 0 {
+		pick = nav[len(nav)-1]
+		for _, h := range nav {
+			if g.ContentY(h) >= target {
+				pick = h
+				break
+			}
+		}
+	} else {
+		for _, h := range nav {
+			if g.ContentY(h) <= target {
+				pick = h
+			}
+		}
+	}
+	s.setCursor(pick)
+	s.revealCursor()
 }
 
 func (s *Sidebar) width() int {
@@ -933,7 +1305,10 @@ func (s *Sidebar) buildRows() {
 	}
 	s.wasBusy = busyW
 	s.rows = BuildRows(s.snap, s.byPane, s.lastActive, s.home)
-	busy := len(busyP) > 0
+	if s.sdata != nil {
+		s.sdata.Ver++ // the rows a search ranks changed
+	}
+	busy := len(busyP) > 0 || s.running() > 0
 	for _, r := range s.rows {
 		if prev, ok := s.badges[r.ID]; r.Badge != "" && (!ok || prev != r.Badge) && !r.Active {
 			s.startFlash(r.Badge)
@@ -969,6 +1344,8 @@ func (s *Sidebar) view() ui.View {
 		HoverPlus: s.hoverPlus, HoverSearch: s.hoverSearch,
 		DragFrom: -1, DragTo: -1, Flash: s.flash, Pinned: s.pinned, Search: s.search,
 		Collapsed: !s.pinned, HoverButton: s.hoverButton,
+		Scroll: s.scroll, Compact: s.compact, HoverCompact: s.hoverCompact,
+		NoPreviews: !s.cfg.Previews, NoElapsed: !s.cfg.Elapsed, HoverSettings: s.hoverSettings,
 		Now: time.Now(),
 	}
 	if s.edit != nil {
@@ -990,6 +1367,23 @@ func (s *Sidebar) view() ui.View {
 		}
 	}
 	v.Clock = time.Now().Format("15:04") // onMinute redraws
+	if s.setOpen {
+		m := &ui.SettingsMenu{Cursor: s.setCur, Hover: s.settingHover}
+		for _, r := range settings.Rows() {
+			m.Labels = append(m.Labels, r.Label)
+			m.Values = append(m.Values, s.cfg.Display(r.Key))
+			m.Headers = append(m.Headers, r.Header())
+		}
+		v.Settings = m
+	}
+	if s.search != nil && s.sdata != nil {
+		v.SearchData = s.sdata
+	}
+	if s.logOpen && !s.setOpen {
+		v.Log = &ui.LogView{Lines: s.logLines, Back: s.logBack}
+	}
+	v.ActRun = s.running()
+	v.ActGlyph = s.ind.current(time.Now())
 	return v
 }
 
@@ -1068,6 +1462,7 @@ func (s *Sidebar) render() {
 	}
 	lines, g := ui.RenderFrame(s.view())
 	s.geom, s.geomOK = g, true
+	s.scroll = g.Scroll // clamped to the content
 	s.term.Draw(lines)
 }
 

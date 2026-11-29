@@ -26,7 +26,8 @@ type Mouse struct {
 type Key struct {
 	Rune rune
 	// enter esc backspace delete left right up down home end tab
-	// ctrl-a ctrl-c ctrl-e ctrl-n ctrl-p ctrl-u ctrl-w; focus-in and
+	// pgup pgdn ctrl-a ctrl-b ctrl-c ctrl-d ctrl-e ctrl-f ctrl-n ctrl-p
+	// ctrl-u ctrl-w; focus-in and
 	// focus-out are DECSET 1004 reports, not keys.
 	Name string
 }
@@ -101,6 +102,10 @@ func Parse(b []byte) (evs []Input, rest []byte) {
 					name = "home"
 				case "4", "8":
 					name = "end"
+				case "5":
+					name = "pgup"
+				case "6":
+					name = "pgdn"
 				}
 			}
 			if name != "" {
@@ -123,7 +128,7 @@ func Parse(b []byte) (evs []Input, rest []byte) {
 			continue
 		}
 		if c < 0x20 {
-			names := map[byte]string{1: "ctrl-a", 3: "ctrl-c", 5: "ctrl-e", 14: "ctrl-n", 16: "ctrl-p", 21: "ctrl-u", 23: "ctrl-w", 2: "left", 6: "right"}
+			names := map[byte]string{1: "ctrl-a", 2: "ctrl-b", 3: "ctrl-c", 4: "ctrl-d", 5: "ctrl-e", 6: "ctrl-f", 14: "ctrl-n", 16: "ctrl-p", 18: "ctrl-r", 21: "ctrl-u", 23: "ctrl-w"}
 			if n, ok := names[c]; ok {
 				evs = append(evs, Input{Key: &Key{Name: n}})
 			}

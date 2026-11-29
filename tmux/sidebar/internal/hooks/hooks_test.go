@@ -101,7 +101,8 @@ func TestPlanPaneState(t *testing.T) {
 		{"failure", "StopFailure", st, Input{ErrorType: "rate_limit"}, away,
 			[]string{"set -p -t %5 @pane_status 'error'", "set -p -t %5 @pane_wait_reason 'rate_limit'", "set -pu -t %5 @pane_started_at"}, nil},
 		{"session start resets", "SessionStart", State{Pane: "%5"}, Input{Source: "startup"}, nil,
-			[]string{"set -p -t %5 @pane_status 'idle'", "set -pu -t %5 @pane_prompt", "set -pu -t %5 @pane_started_at", "set -pu -t %5 @pane_badge"}, nil},
+			[]string{"set -p -t %5 @pane_status 'idle'", "set -pu -t %5 @pane_prompt", "set -pu -t %5 @pane_started_at", "set -pu -t %5 @pane_badge",
+				"if -F -t %5 '#{@pane_name_locked}' '' 'set -pu -t %5 @pane_name ; set -pu -t %5 @pane_name_fallback ; set -pu -t %5 @pane_name_key ; set -pu -t %5 @pane_name_input'"}, nil},
 		{"clear resets", "SessionStart", State{Pane: "%5"}, Input{Source: "clear"}, nil,
 			[]string{"set -p -t %5 @pane_status 'idle'", "set -pu -t %5 @pane_prompt", "set -pu -t %5 @pane_prompt_source"}, nil},
 		{"resume goes idle and keeps the prompt", "SessionStart", State{Pane: "%5"}, Input{Source: "resume"}, nil,
@@ -118,7 +119,7 @@ func TestPlanPaneState(t *testing.T) {
 		{"other task- tags are user text", "UserPromptSubmit", st, Input{Prompt: "<task-list> tidy"}, nil,
 			[]string{"set -p -t %5 @pane_prompt '<task-list> tidy'"}, nil},
 		{"session end tears down", "SessionEnd", State{Pane: "%5"}, Input{}, nil,
-			[]string{"set -pu -t %5 @pane_status", "set -pu -t %5 @pane_prompt_source", "if -F -t %5 '#{@pane_name_locked}' '' 'set -pu -t %5 @pane_name'"}, []string{"@pane_name_locked\n"}},
+			[]string{"set -pu -t %5 @pane_status", "set -pu -t %5 @pane_prompt_source", "if -F -t %5 '#{@pane_name_locked}' '' 'set -pu -t %5 @pane_name ; set -pu -t %5 @pane_name_fallback ; set -pu -t %5 @pane_name_key ; set -pu -t %5 @pane_name_input'"}, []string{"@pane_name_locked\n"}},
 	}
 	for _, c := range cases {
 		got := plan(c.event, c.st, c.in, c.cs)
@@ -143,8 +144,9 @@ func TestPlanPaneState(t *testing.T) {
 }
 
 func TestStateAndInputParsing(t *testing.T) {
-	st, ok := parseState("@2\tbase\tdone\t123\tattention\t1\twaiting\t1700\tname\twith tab", "%5")
-	if !ok || st.Window != "@2" || st.PanePid != 123 || st.PaneBadge != "attention" || !st.PaneActive || st.Status != "waiting" || st.StartedAt != "1700" || st.WindowName != "name\twith tab" {
+	st, ok := parseState("@2\tbase\tdone\t123\tattention\t1\twaiting\t1700\t0\t\tname\twith tab", "%5")
+	if !ok || st.Window != "@2" || st.PanePid != 123 || st.PaneBadge != "attention" || !st.PaneActive || st.Status != "waiting" || st.StartedAt != "1700" || st.WindowName != "name\twith tab" ||
+		st.Toasts != "0" || st.Banner != "" || jobOn(st.Toasts, "toasts") {
 		t.Errorf("%+v %v", st, ok)
 	}
 	in, err := ParseInput([]byte(`{"hook_event_name":"StopFailure","error":{"code":1},"error_type":"overloaded","last_assistant_message":"x"}`))
@@ -167,5 +169,25 @@ func TestNoticeBodyRedacts(t *testing.T) {
 	}
 	if got := NoticeBody(st, Input{}); got != "! api needs you" {
 		t.Errorf("empty message: %q", got)
+	}
+}
+
+func TestWithoutToasts(t *testing.T) {
+	cs := []notify.Client{{Name: "/dev/ttys1", Window: "@1"}}
+	cmds := Plan("Stop", State{Pane: "%5", Window: "@2", Status: "running", Session: "s", WindowName: "w"}, Input{}, cs, time.Unix(1800000000, 0))
+	has := func(cmds []string) bool {
+		for _, c := range cmds {
+			if strings.HasPrefix(c, "display-message -c ") {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(cmds) {
+		t.Fatalf("no toast in %v", cmds)
+	}
+	rest := WithoutToasts(cmds)
+	if has(rest) || len(rest) == 0 || len(rest) >= len(cmds) {
+		t.Errorf("%v", rest)
 	}
 }

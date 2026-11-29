@@ -168,6 +168,41 @@ func PaneInput(panes []PaneInfo, pane string, prompts map[string]PromptEntry, fo
 	return Input{}
 }
 
+// ShellPaneInput is the input to name one shell pane from: its own last
+// MaxCommands commands, its foreground command and its folder, never a
+// sibling's. Empty for a sidebar pane, a pane running Claude (its prompt
+// names it), an unknown pane, or a pane with no logged command.
+func ShellPaneInput(panes []PaneInfo, pane string, logs map[string][]LogEntry, folder func(string) (string, string)) Input {
+	for _, p := range panes {
+		if p.ID != pane || p.Sidebar || p.RunsClaude() {
+			continue
+		}
+		var in Input
+		ls := logs[p.ID]
+		if len(ls) > MaxCommands {
+			ls = ls[len(ls)-MaxCommands:]
+		}
+		for _, e := range ls {
+			if c := Redact(e.Cmd); c != "" {
+				in.Commands = append(in.Commands, c)
+			}
+		}
+		if len(in.Commands) == 0 {
+			return Input{}
+		}
+		if !IsShellCmd(p.Cmd) {
+			in.Fg = p.Cmd
+		}
+		l, key := folder(p.Path)
+		if l != "" {
+			in.Folders = []string{l}
+		}
+		in.Key = key
+		return in
+	}
+	return Input{}
+}
+
 func without(xs []string, x string) []string {
 	var out []string
 	for _, v := range xs {

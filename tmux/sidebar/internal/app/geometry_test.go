@@ -166,24 +166,24 @@ func TestHoverFollowsGeometry(t *testing.T) {
 	if s.hover != 1 {
 		t.Errorf("rail y=3: hover %d, want 1", s.hover)
 	}
-	s.onInput(motion(5, 2))
+	s.onInput(motion(5, 1))
 	if s.hover != -1 {
 		t.Errorf("rail blank line: hover %d", s.hover)
 	}
 	s.w = ui.ExpandedWidth
 	s.geomOK = false
 	// 0 summary, 1 search, 2 blank, 3-6 @1 (header, claude, + main,
-	// waiting for prompt…), 7 blank, 8 @2, 9 %2, 10 %3, 11 blank, 12-13
-	// @3 (header, ~/src), 14 blank, 15 "+".
-	for y, want := range map[int][2]int{3: {0, -1}, 6: {0, -1}, 7: {-1, -1}, 8: {1, -1}, 9: {1, 0}, 10: {1, 1}, 13: {2, -1}} {
+	// waiting for prompt…), 7 blank, 8 @2, 9 %2, 10 spacer, 11 %3,
+	// 12 blank, 13-14 @3 (header, ~/src), 15 blank, 16 "+".
+	for y, want := range map[int][2]int{3: {0, -1}, 6: {0, -1}, 7: {-1, -1}, 8: {1, -1}, 9: {1, 0}, 10: {-1, -1}, 11: {1, 1}, 14: {2, -1}} {
 		s.onInput(motion(20, y))
 		if s.hover != want[0] || s.hoverPane != want[1] {
 			t.Errorf("expanded y=%d: hover %d/%d, want %v", y, s.hover, s.hoverPane, want)
 		}
 	}
-	s.onInput(motion(20, 15))
+	s.onInput(motion(20, 16))
 	if !s.hoverPlus {
-		t.Error("expanded y=15 is not the + row")
+		t.Error("expanded y=16 is not the + row")
 	}
 	s.onInput(motion(20, 1))
 	if !s.hoverSearch {
@@ -197,15 +197,15 @@ func TestClicksUseRenderedGeometry(t *testing.T) {
 	s := testSidebar(ui.ExpandedWidth)
 	_, s.geom = ui.RenderFrame(s.view())
 	s.geomOK = true
-	if h := s.hitAt(20, 10); h != ui.PaneHit(1, 1) {
+	if h := s.hitAt(20, 11); h != ui.PaneHit(1, 1) {
 		t.Errorf("recorded frame hit %+v", h)
 	}
 	s.rows = s.rows[1:] // the model moved on; the screen has not
-	if h := s.hitAt(20, 10); h != ui.PaneHit(1, 1) {
+	if h := s.hitAt(20, 11); h != ui.PaneHit(1, 1) {
 		t.Errorf("hit drifted from the frame on screen: %+v", h)
 	}
 	s.w = ui.CollapsedWidth // resized: the recorded frame is stale
-	if h := s.hitAt(5, 1); h != ui.RowHit(0) {
+	if h := s.hitAt(5, 2); h != ui.RowHit(0) {
 		t.Errorf("fresh layout hit %+v", h)
 	}
 }
@@ -231,8 +231,8 @@ func TestMenuLineUsesTargetGeometry(t *testing.T) {
 	if got := s.menuLine(ui.RowHit(1), 3); got != 8 {
 		t.Errorf("window menu line %d, want its header at 8", got)
 	}
-	if got := s.menuLine(ui.PaneHit(1, 1), 3); got != 10 {
-		t.Errorf("pane menu line %d, want 10", got)
+	if got := s.menuLine(ui.PaneHit(1, 1), 3); got != 11 {
+		t.Errorf("pane menu line %d, want 11", got)
 	}
 	s.expanded = false
 	if got := s.menuLine(ui.RowHit(1), 9); got != 3 {
@@ -374,7 +374,7 @@ func TestDragAcrossBlocks(t *testing.T) {
 		t.Errorf("reorder %v", cmds(s).cmds)
 	}
 	// A pane item does not start a drag.
-	s.onInput(lpress(8, 10))
+	s.onInput(lpress(8, 11))
 	s.onInput(ui.Input{Mouse: &ui.Mouse{Button: ui.ButtonLeft, Motion: true, X: 8, Y: 13}})
 	if s.dragTo != -1 {
 		t.Errorf("pane drag to %d", s.dragTo)
@@ -386,12 +386,12 @@ func TestDragAcrossBlocks(t *testing.T) {
 func TestClickFocusesAndSelects(t *testing.T) {
 	s := testSidebar(ui.ExpandedWidth)
 	defer stop(s)
-	s.onInput(lpress(8, 10))
+	s.onInput(lpress(8, 11))
 	if !s.kbd || !cmds(s).has("select-pane -t %9") {
 		t.Fatalf("press did not focus: kbd %v %v", s.kbd, cmds(s).cmds)
 	}
 	cmds(s).reset()
-	s.onInput(release(8, 10))
+	s.onInput(release(8, 11))
 	c := strings.Join(cmds(s).cmds, " ; ")
 	if c != "select-window -t @2 ; select-pane -t %3" || !s.kbd || s.lastActive["@2"] != "%3" {
 		t.Errorf("click on %%3: %q kbd %v", c, s.kbd)

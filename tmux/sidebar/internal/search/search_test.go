@@ -1,0 +1,137 @@
+package search
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/fuzzy"
+)
+
+// A name match ranks above the same word in content; content alone
+// still finds the pane, with a snippet from the best source.
+func TestScoreRanking(t *testing.T) {
+	terms := fuzzy.Parse("terraform")
+	byName, ok1 := Score([]string{"terraform vpc refactor", "infra", ""}, Pane{}, terms)
+	byCmd, ok2 := Score([]string{"zsh · infra", "infra", ""}, Pane{Commands: []string{"ls", "terraform plan -out x"}}, terms)
+	byScroll, ok3 := Score([]string{"zsh · tmp", "tmp", ""}, Pane{Scrollback: []string{"Terraform will perform the following actions"}}, fuzzy.Parse("terraform"))
+	// Smart case: "terraform" folds, so "Terraform" in scrollback matches.
+	if !ok1 || !ok2 || !ok3 {
+		t.Fatalf("matched %v %v %v", ok1, ok2, ok3)
+	}
+	if !(byName.Score > byCmd.Score && byCmd.Score > byScroll.Score) {
+		t.Errorf("ranking name %d cmd %d scroll %d", byName.Score, byCmd.Score, byScroll.Score)
+	}
+	if byName.Glyph != "" || byCmd.Glyph != GlyphCommand || byCmd.Snippet != "terraform plan -out x" || byScroll.Glyph != GlyphScrollback {
+		t.Errorf("snippets %+v %+v %+v", byName, byCmd, byScroll)
+	}
+	if _, ok := Score([]string{"zsh"}, Pane{Commands: []string{"git status"}}, fuzzy.Parse("terraform")); ok {
+		t.Error("no match matched")
+	}
+	// Every term within one line: split across lines is no hit.
+	if _, ok := Score([]string{"zsh"}, Pane{Commands: []string{"kubectl get pods", "helm list"}}, fuzzy.Parse("pods helm")); ok {
+		t.Error("terms across lines matched")
+	}
+	h, _ := Score([]string{"zsh"}, Pane{Desc: "debugging the payments pod", Keywords: "payments k8s"}, fuzzy.Parse("payments"))
+	if h.Glyph != GlyphDesc {
+		t.Errorf("desc hit %+v", h)
+	}
+}
+
+func TestClean(t *testing.T) {
+	s := Clean("curl -H 'Authorization: Bearer abc.def' https://x\tY2xhdWRlLXNpZGViYXItc2VjcmV0LWJsb2ItMTIzNDU2Nzg5MA==")
+	if strings.Contains(s, "abc.def") || strings.Contains(s, "c2VjcmV0") || strings.Contains(s, "\t") {
+		t.Errorf("%q", s)
+	}
+}
+
+const transcript = `{"type":"user","message":{"role":"user","content":"fix the zebra login bug"}}
+{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"secret thoughts"},{"type":"text","text":"Looking at the zebra handler"},{"type":"tool_use","name":"Bash","input":{"command":"grep -rn zebra src/"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","content":"tool output zebra"}]}}
+{"type":"attachment","attachment":{"content":"attached zebra"}}
+{"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"sidechain zebra"}]}}
+{"type":"ai-title","aiTitle":"Zebra login fix"}
+{"type":"last-prompt","lastPrompt":"and the token=hunter2 too"}
+{"type":"brand-new-kind","message":{"content":"future zebra"}}
+not json at all
+{"type":"user","message":{"content":{"weird":"shape"}}}
+`
+
+// Extraction keeps prompts, text, tool commands and titles; it drops
+// tool results, thinking, attachments, side chains, and fails closed on
+// records it does not know.
+func TestExtract(t *testing.T) {
+	var got []string
+	for _, l := range strings.Split(transcript, "\n") {
+		got = append(got, Extract([]byte(l))...)
+	}
+	want := []string{"fix the zebra login bug", "Looking at the zebra handler", "Bash grep -rn zebra src/", "Zebra login fix", "and the token=*** too"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("extract\n got %q\nwant %q", got, want)
+	}
+}
+
+// Deltas: a second read takes only the new records; caps hold.
+func TestTranscriptUpdate(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "t.jsonl")
+	os.WriteFile(p, []byte(transcript), 0o600)
+	tr := &Transcript{Path: p}
+	tr.Update()
+	if len(tr.Lines) != 5 {
+		t.Fatalf("lines %q", tr.Lines)
+	}
+	f, _ := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0)
+	f.WriteString(`{"type":"user","message":{"content":"second prompt"}}` + "\n" + `{"type":"user","message":{"content":"half`)
+	f.Close()
+	tr.Update()
+	if len(tr.Lines) != 6 || tr.Lines[5] != "second prompt" {
+		t.Errorf("delta %q", tr.Lines)
+	}
+	var big strings.Builder
+	for i := 0; i < 500; i++ {
+		big.WriteString(`{"type":"user","message":{"content":"` + strings.Repeat("x", 300) + `"}}` + "\n")
+	}
+	os.WriteFile(p, []byte(big.String()), 0o600) // replaced: bigger, starts over? no: appended view
+	tr2 := &Transcript{Path: p}
+	tr2.Update()
+	size := 0
+	for _, l := range tr2.Lines {
+		size += len(l)
+	}
+	if len(tr2.Lines) > TranscriptLines || size > TranscriptBytes {
+		t.Errorf("caps: %d lines %d bytes", len(tr2.Lines), size)
+	}
+	// A missing file: nothing, no panic.
+	(&Transcript{Path: filepath.Join(t.TempDir(), "none")}).Update()
+}
+
+func TestScrollbackCaps(t *testing.T) {
+	text := "a\n\nb\na\n" + strings.Repeat(strings.Repeat("y", 100)+"\n", 2000)
+	l := Scrollback(text)
+	size := 0
+	for _, s := range l {
+		size += len(s)
+	}
+	if size > ScrollPane || l[0] == "" {
+		t.Errorf("pane cap %d", size)
+	}
+	panes := map[string]*Pane{}
+	for i := 0; i < 40; i++ {
+		var lines []string
+		for k := 0; k < 300; k++ {
+			lines = append(lines, strings.Repeat("z", 200))
+		}
+		panes[string(rune('a'+i))] = &Pane{Scrollback: lines}
+	}
+	CapTotal(panes)
+	total := 0
+	for _, p := range panes {
+		for _, s := range p.Scrollback {
+			total += len(s)
+		}
+	}
+	if total > ScrollTotal {
+		t.Errorf("total %d", total)
+	}
+}
