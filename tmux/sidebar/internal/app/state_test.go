@@ -80,10 +80,10 @@ func TestBuildRows(t *testing.T) {
 	if rows[0].Dot != ui.DotBusy || !rows[0].Active {
 		t.Errorf("row 1 %+v", rows[0])
 	}
-	if rows[1].Dot != ui.DotShell || rows[1].Detail != "tmp" || rows[1].Badge != "done" || !rows[1].Fallback {
+	if rows[1].Dot != ui.DotShell || rows[1].Folder != "/tmp" || rows[1].Branch != "" || rows[1].Badge != "done" || !rows[1].Fallback {
 		t.Errorf("row 2 %+v (last-active pane should win over the active one)", rows[1])
 	}
-	if rows[2].Dot != ui.DotNeedsYou || rows[2].Detail != "log" {
+	if rows[2].Dot != ui.DotNeedsYou || rows[2].Folder != "/var/log" {
 		t.Errorf("row 3 %+v", rows[2])
 	}
 }
@@ -104,8 +104,24 @@ func TestGitBranch(t *testing.T) {
 	if b := GitBranch(filepath.Join(d, "wt")); b != "0123456" {
 		t.Errorf("detached %q", b)
 	}
-	if Detail(d, d) != "~" {
-		t.Error("home")
+}
+
+func TestDetail(t *testing.T) {
+	d := t.TempDir()
+	os.MkdirAll(filepath.Join(d, "repo", ".git"), 0o755)
+	os.MkdirAll(filepath.Join(d, "src", "app"), 0o755)
+	os.WriteFile(filepath.Join(d, "repo", ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644)
+	cases := []struct{ path, branch, folder string }{
+		{"", "", ""},
+		{d, "", ""}, // home: nothing worth a line
+		{filepath.Join(d, "repo"), "main", ""},
+		{filepath.Join(d, "src", "app"), "", "~/src/app"},
+		{d + "x", "", d + "x"}, // shares the prefix, not under home
+	}
+	for _, c := range cases {
+		if b, f := Detail(c.path, d); b != c.branch || f != c.folder {
+			t.Errorf("Detail(%q) = %q,%q want %q,%q", c.path, b, f, c.branch, c.folder)
+		}
 	}
 }
 

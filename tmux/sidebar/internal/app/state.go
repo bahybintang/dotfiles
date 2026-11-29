@@ -304,26 +304,32 @@ func BuildRows(s Snapshot, byPane map[string][]claude.Session, lastActive map[st
 			ref = &users[0]
 		}
 		if ref != nil {
-			r.Detail = Detail(ref.Path, home)
+			r.Branch, r.Folder = Detail(ref.Path, home)
 		}
 		rows = append(rows, r)
 	}
 	return rows
 }
 
-// Detail is the second row line: the git branch when path is in a
-// repository, else the folder name.
-func Detail(path, home string) string {
+// Detail is what the second row line can show for a window in path: its
+// git branch, else the folder with home written as "~" ("" for home
+// itself, which is not worth a line).
+func Detail(path, home string) (branch, folder string) {
 	if path == "" {
-		return ""
+		return "", ""
 	}
 	if b := GitBranch(path); b != "" {
-		return " " + b
+		return b, ""
 	}
-	if path == home {
-		return "~"
+	if home != "" && home != "/" {
+		if path == home {
+			return "", ""
+		}
+		if rel, ok := strings.CutPrefix(path, home+"/"); ok {
+			return "", "~/" + rel
+		}
 	}
-	return filepath.Base(path)
+	return "", path
 }
 
 // GitBranch reads the branch of the repository containing dir without

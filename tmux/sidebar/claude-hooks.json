@@ -1,0 +1,20 @@
+{
+  "preferredNotifChannel": "notifications_disabled",
+  "hooks": {
+    "UserPromptSubmit": [
+      {"hooks": [{"type": "command", "command": "[ -x ~/.local/bin/tmux-sidebar ] && ~/.local/bin/tmux-sidebar hook UserPromptSubmit || true", "timeout": 5}]}
+    ],
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "[ -x ~/.local/bin/tmux-sidebar ] && ~/.local/bin/tmux-sidebar hook Stop || true", "timeout": 5}]}
+    ],
+    "Notification": [
+      {"hooks": [{"type": "command", "command": "[ -x ~/.local/bin/tmux-sidebar ] && ~/.local/bin/tmux-sidebar hook Notification || true", "timeout": 5}]}
+    ],
+    "SessionStart": [
+      {"matcher": "clear", "hooks": [{"type": "command", "command": "[ -x ~/.local/bin/tmux-sidebar ] && ~/.local/bin/tmux-sidebar hook SessionStart || true", "timeout": 5}]}
+    ],
+    "PostToolUse": [
+      {"hooks": [{"type": "command", "command": "[ -x ~/.local/bin/tmux-sidebar ] && ~/.local/bin/tmux-sidebar hook PostToolUse || true", "timeout": 5, "async": true}]}
+    ]
+  }
+}

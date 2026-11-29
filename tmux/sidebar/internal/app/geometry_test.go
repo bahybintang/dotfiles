@@ -15,9 +15,10 @@ func testSidebar(w int) *Sidebar {
 		w: w, h: 16, hover: -1, dragTo: -1, sessName: "base",
 		collapseC: make(chan struct{}, 1),
 		rows: []ui.Row{
-			{ID: "@1", Index: 1, Name: "dotfiles", Active: true},
+			// Expanded: two lines, one, two (a line 2 only with a detail).
+			{ID: "@1", Index: 1, Name: "dotfiles", Active: true, Branch: "main"},
 			{ID: "@2", Index: 2, Name: "payments pod debug"},
-			{ID: "@3", Index: 3, Name: "zsh"},
+			{ID: "@3", Index: 3, Name: "zsh", Folder: "~/src"},
 		},
 	}
 }
@@ -47,8 +48,8 @@ func TestPaneWidths(t *testing.T) {
 	}
 }
 
-// Collapsed rows are one line each, expanded rows two: hover follows the
-// geometry of the width the pane has.
+// Collapsed rows are one line each, expanded rows one or two: hover
+// follows the geometry of the width the pane has.
 func TestHoverFollowsGeometry(t *testing.T) {
 	s := testSidebar(ui.CollapsedWidth)
 	defer stop(s)
@@ -63,15 +64,15 @@ func TestHoverFollowsGeometry(t *testing.T) {
 		t.Errorf("collapsed y=4: hover %d plus %v, want the + row", s.hover, s.hoverPlus)
 	}
 	s.w = ui.ExpandedWidth
-	for y, want := range map[int]int{1: 0, 2: 0, 3: 1, 4: 1, 5: 2, 6: 2} {
+	for y, want := range map[int]int{1: 0, 2: 0, 3: 1, 4: 2, 5: 2} {
 		s.onInput(motion(20, y))
 		if s.hover != want {
 			t.Errorf("expanded y=%d: hover %d, want %d", y, s.hover, want)
 		}
 	}
-	s.onInput(motion(20, 7))
+	s.onInput(motion(20, 6))
 	if !s.hoverPlus {
-		t.Error("expanded y=7 is not the + row")
+		t.Error("expanded y=6 is not the + row")
 	}
 }
 
@@ -116,10 +117,13 @@ func TestReleaseTarget(t *testing.T) {
 func TestMenuLineUsesTargetGeometry(t *testing.T) {
 	s := testSidebar(ui.CollapsedWidth)
 	// Right-click on the rail expands it before the menu opens: row 1 is
-	// on lines 3-4 of the overlay, so the menu opens under line 4.
+	// on line 3 of the overlay (one line), row 2 on lines 4-5.
 	s.expanded = true
-	if got := s.menuLine(1, 2); got != 4 {
-		t.Errorf("expanded menu line %d, want 4", got)
+	if got := s.menuLine(1, 2); got != 3 {
+		t.Errorf("expanded menu line %d, want 3", got)
+	}
+	if got := s.menuLine(2, 3); got != 5 {
+		t.Errorf("expanded two-line row menu line %d, want 5", got)
 	}
 	s.expanded = false
 	if got := s.menuLine(1, 2); got != 2 {
@@ -233,5 +237,27 @@ func TestOutsideClickIgnored(t *testing.T) {
 		if name != "collapsed" && !s.expanded {
 			t.Errorf("%s: collapsed", name)
 		}
+	}
+}
+
+// Press and drag land on the right rows when one- and two-line rows mix.
+func TestPressAndDragWithMixedRowHeights(t *testing.T) {
+	s := testSidebar(ui.ExpandedWidth)
+	defer stop(s)
+	s.expanded = true
+	s.onInput(ui.Input{Mouse: &ui.Mouse{Button: ui.ButtonLeft, Press: true, X: 8, Y: 2}})
+	if s.pressed == nil || s.pressed.hit != (ui.Hit{Kind: ui.HitRow, Row: 0}) {
+		t.Fatalf("press on row 0's second line: %+v", s.pressed)
+	}
+	for y, want := range map[int]int{3: 1, 4: 2, 5: 2, 1: 0} {
+		s.onInput(ui.Input{Mouse: &ui.Mouse{Button: ui.ButtonLeft, Motion: true, X: 8, Y: y}})
+		if s.dragTo != want {
+			t.Errorf("drag to y=%d: row %d, want %d", y, s.dragTo, want)
+		}
+	}
+	s.pressed = nil
+	s.onInput(ui.Input{Mouse: &ui.Mouse{Button: ui.ButtonLeft, Press: true, X: 8, Y: 6}})
+	if s.pressed == nil || s.pressed.hit.Kind != ui.HitPlus {
+		t.Errorf("press on the + row: %+v", s.pressed)
 	}
 }

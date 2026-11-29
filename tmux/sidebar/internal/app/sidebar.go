@@ -827,7 +827,7 @@ func (s *Sidebar) menuLine(row, y int) int {
 	v.Width = s.width()
 	g := ui.Layout(v)
 	if row >= 0 && row < len(g.RowY) {
-		return g.RowY[row] + g.RowH - 1
+		return g.RowY[row] + g.RowH[row] - 1
 	}
 	return y
 }

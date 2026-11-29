@@ -62,6 +62,28 @@ func Truncate(s string, w int) string {
 	return b.String()
 }
 
+// TruncateLeft cuts s to at most w cells from the left, starting with "…"
+// when cut, and at a "/" when one is left so a path reads "…/sub/dir".
+func TruncateLeft(s string, w int) string {
+	if w <= 0 {
+		return ""
+	}
+	if Width(s) <= w {
+		return s
+	}
+	rs := []rune(s)
+	i, n := len(rs), 0
+	for i > 0 && n+RuneWidth(rs[i-1]) <= w-1 {
+		i--
+		n += RuneWidth(rs[i])
+	}
+	tail := string(rs[i:])
+	if k := strings.IndexByte(tail, '/'); k > 0 && k < len(tail)-1 {
+		tail = tail[k:]
+	}
+	return "…" + tail
+}
+
 // WrapName splits s over two lines of w1 and w2 cells. It breaks at the
 // last space that keeps the first line within w1; a first word longer than
 // w1 is broken at the cell limit (a wide character that would straddle it
@@ -170,15 +192,6 @@ func pad(s string, w int) string {
 	s = Truncate(s, w)
 	if d := w - Width(s); d > 0 {
 		s += strings.Repeat(" ", d)
-	}
-	return s
-}
-
-// padLeft right-aligns s in w cells.
-func padLeft(s string, w int) string {
-	s = Truncate(s, w)
-	if d := w - Width(s); d > 0 {
-		s = strings.Repeat(" ", d) + s
 	}
 	return s
 }

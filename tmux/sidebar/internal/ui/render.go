@@ -18,9 +18,9 @@ const (
 type Dot int
 
 const (
-	DotShell    Dot = iota // plain shell: dim
-	DotClaude              // Claude idle in the window being viewed
-	DotNeedsYou            // Claude idle in another window
+	DotShell    Dot = iota // plain shell: no glyph
+	DotClaude              // Claude idle in the window being viewed: lavender
+	DotNeedsYou            // Claude idle in another window: yellow
 	DotBusy                // Claude working: spinner
 )
 
@@ -29,7 +29,8 @@ type Row struct {
 	ID       string // "@3"
 	Index    int
 	Name     string
-	Detail   string // folder basename or " branch"
+	Branch   string // git branch of the window's folder, if any
+	Folder   string // "~/sub/path" or an absolute path; "" for home
 	Active   bool
 	Badge    string // "done" | "attention" | ""
 	Fallback bool   // name came from a fallback namer: dim ⌁
@@ -61,14 +62,26 @@ type View struct {
 	Pinned        bool
 }
 
-// Expanded reports whether the frame is the wide view (two lines per row
-// when they fit). Anything nearer ExpandedWidth than CollapsedWidth is.
+// Expanded reports whether the frame is the wide view (a second line for
+// rows that have one, when they fit). Anything nearer ExpandedWidth than
+// CollapsedWidth is.
 func (v View) Expanded() bool { return v.Width >= (CollapsedWidth+ExpandedWidth)/2 }
+
+// bordered: the hover overlay spends its last column on an edge.
+func (v View) bordered() bool { return v.Expanded() && !v.Pinned }
+
+// inner is the width rows are drawn in, the overlay edge excluded.
+func (v View) inner() int {
+	if v.bordered() {
+		return v.Width - 1
+	}
+	return v.Width
+}
 
 // Geometry is where things are on screen.
 type Geometry struct {
 	RowY    []int // first line of each visible row
-	RowH    int   // lines per row: 1 collapsed or crowded, 2 expanded
+	RowH    []int // lines of each visible row: 1, or 2 expanded with a detail
 	PlusY   int   // -1 when there is no room
 	FooterY int
 }
@@ -76,28 +89,48 @@ type Geometry struct {
 const (
 	topPad      = 1
 	footerLines = 2 // separator + session line
-	prefixW     = 5 // " 1 ● ": number (2), space, dot, space
+	// prefixW is "▌12● " for numbers up to two digits: bar, number (2),
+	// status glyph, space. The name starts in the next column.
+	prefixW = 5
 )
 
-// Layout computes the geometry. Collapsed, every row is one line;
-// expanded, two (name, then folder/branch or the rest of the name), unless
-// the rows would not fit, in which case one. Rows that still do not fit
-// are cut.
+// prefixWidth is prefixW, plus the cells a number of three or more digits
+// pushes the row by.
+func prefixWidth(r Row) int {
+	return prefixW + max(0, len(strconv.Itoa(r.Index))-2)
+}
+
+// Layout computes the geometry. Collapsed, every row is one line.
+// Expanded, a row takes a second line only when it has something to show
+// there (see rowLines); if those rows would not fit, every row takes one.
+// Rows that still do not fit are cut.
 func Layout(v View) Geometry {
-	g := Geometry{PlusY: -1, RowH: 1}
+	g := Geometry{PlusY: -1}
 	g.FooterY = max(0, v.Height-footerLines)
 	avail := g.FooterY - topPad - 1 // one line for "+"
 	n := len(v.Rows)
-	if v.Expanded() && n*2 <= avail {
-		g.RowH = 2
+	hs := make([]int, n)
+	total := 0
+	for i, r := range v.Rows {
+		hs[i] = 1
+		if v.Expanded() {
+			hs[i] = v.rowLines(r)
+		}
+		total += hs[i]
+	}
+	if total > avail {
+		for i := range hs {
+			hs[i] = 1
+		}
 	}
 	y := topPad
 	for i := 0; i < n; i++ {
-		if y+g.RowH > g.FooterY {
+		if y+hs[i] > g.FooterY {
 			break
 		}
 		g.RowY = append(g.RowY, y)
-		y += g.RowH
+		g.RowH = append(g.RowH, hs[i])
+		y += hs[i]
 	}
 	if y < g.FooterY {
 		g.PlusY = y
@@ -125,7 +158,7 @@ type Hit struct {
 func HitTest(v View, x, y int) Hit {
 	g := Layout(v)
 	for i, ry := range g.RowY {
-		if y >= ry && y < ry+g.RowH {
+		if y >= ry && y < ry+g.RowH[i] {
 			return Hit{HitRow, i}
 		}
 	}
@@ -145,16 +178,17 @@ func (v View) baseBg() string {
 	return Mantle
 }
 
+// dotGlyph is the status column: blank for a plain shell.
 func dotGlyph(r Row, spin int) (string, string) {
 	switch r.Dot {
 	case DotBusy:
 		return string(spinner[spin%len(spinner)]), Peach
 	case DotNeedsYou:
-		return "●", Teal
+		return "●", Yellow
 	case DotClaude:
-		return "●", Overlay1
+		return "●", Lavender
 	}
-	return "·", Surface2
+	return " ", ""
 }
 
 func badgeGlyph(b string) (string, string) {
@@ -174,11 +208,8 @@ func Render(v View) []string {
 	}
 	g := Layout(v)
 	bg := v.baseBg()
-	w := v.Width
-	bordered := v.Expanded() && !v.Pinned
-	if bordered {
-		w-- // the last column is the overlay's edge
-	}
+	bordered := v.bordered()
+	w := v.inner()
 	wrap := func(l string) string {
 		if bordered {
 			return l + border(bg)
@@ -196,9 +227,10 @@ func Render(v View) []string {
 			out[y] = v.rowCollapsed(i, r, bg, w)
 			continue
 		}
-		l1, l2 := v.rowExpanded(i, r, bg, w, g.RowH == 2)
+		two := g.RowH[i] == 2
+		l1, l2 := v.rowExpanded(i, r, bg, w, two)
 		out[y] = wrap(l1)
-		if g.RowH == 2 && y+1 < len(out) {
+		if two && y+1 < len(out) {
 			out[y+1] = wrap(l2)
 		}
 	}
@@ -211,7 +243,7 @@ func Render(v View) []string {
 		if v.Expanded() {
 			label = " new window"
 		}
-		// "+" sits in the dot column.
+		// "+" sits in the status column, its label in the name column.
 		out[g.PlusY] = wrap(line(w, bg,
 			seg{"   ", style{}},
 			seg{"+", style{fg: fg, bold: true}},
@@ -257,42 +289,45 @@ func bar(active bool) seg {
 	return seg{" ", style{}}
 }
 
-// prefix is the first prefixW cells of a row: the window number
-// right-aligned in two cells, the status dot and the spaces around it. A
-// one-digit number leaves column 0 free for the active row's bar.
+// prefix is the first prefixWidth(r) cells of a row: the active bar, the
+// window number right-aligned in two cells, the status glyph and a space.
+// The same columns in both widths, so the eye learns one position.
 func (v View) prefix(r Row, num style) []seg {
-	n := strconv.Itoa(r.Index)
-	var segs []seg
-	if Width(n) < 2 {
-		segs = append(segs, bar(r.Active), seg{n, num})
-	} else {
-		segs = append(segs, seg{padLeft(n, 2), num})
-	}
 	dot, dotFg := dotGlyph(r, v.Spin)
-	return append(segs,
-		seg{" ", style{}},
-		seg{dot, style{fg: dotFg, bold: r.Dot == DotNeedsYou}},
-		seg{" ", style{}})
+	return []seg{
+		bar(r.Active),
+		{numCell(r.Index), num},
+		{dot, style{fg: dotFg, bold: r.Dot == DotNeedsYou}},
+		{" ", style{}},
+	}
 }
 
-// rowCollapsed is ` N ● name…  B`: one mark in the last column, attention
-// over done over the fallback-name marker.
+// numCell is the window number right-aligned in two cells; a longer one
+// is kept whole and pushes the rest of the row right.
+func numCell(n int) string {
+	s := strconv.Itoa(n)
+	if len(s) < 2 {
+		return " " + s
+	}
+	return s
+}
+
+// rowCollapsed is `▌12● name…   !`: the name runs to the last column, or
+// to the one before the badge. The fallback-name marker is not shown here.
 func (v View) rowCollapsed(i int, r Row, base string, w int) string {
 	bg := v.rowBg(i, r, base)
 	num, name := v.rowStyles(i, r)
 	segs := v.prefix(r, num)
+	pw := prefixWidth(r)
 	if v.Edit != nil && v.Edit.Row == i {
-		return line(w, bg, append(segs, editSegs(v.Edit, w-prefixW)...)...)
+		return line(w, bg, append(segs, editSegs(v.Edit, w-pw)...)...)
 	}
 	mark, markFg := badgeGlyph(r.Badge)
-	if mark == "" && r.Fallback {
-		mark, markFg = "⌁", Surface2
+	nameW := max(0, w-pw-Width(mark))
+	segs = append(segs, seg{pad(sanitize(r.Name), nameW), name})
+	if mark != "" {
+		segs = append(segs, seg{mark, style{fg: markFg, bold: true}})
 	}
-	nameW := max(0, w-prefixW-2)
-	segs = append(segs,
-		seg{pad(sanitize(r.Name), nameW), name},
-		seg{" ", style{}},
-		seg{pad(mark, 1), style{fg: markFg, bold: mark != "⌁"}})
 	return line(w, bg, segs...)
 }
 
@@ -316,24 +351,50 @@ func marks(r Row) ([]seg, int) {
 	return segs, n
 }
 
-// rowExpanded is ` N ● name     B` over the dim folder/branch. A name too
+// detailText is the second line of an expanded row when the name does
+// not need it: `on <branch>`, else the folder shortened from the left.
+func detailText(r Row, w int) string {
+	if r.Branch != "" {
+		return Truncate("on "+sanitize(r.Branch), w)
+	}
+	return TruncateLeft(sanitize(r.Folder), w)
+}
+
+// expandedWidths are the cells for the name on the first line and for
+// the second line of an expanded row drawn in w cells.
+func expandedWidths(r Row, w int) (nameW, restW int) {
+	_, mkW := marks(r)
+	pw := prefixWidth(r)
+	return max(0, w-pw-1-max(mkW, 1)), max(0, w-pw-1)
+}
+
+// rowLines is 2 when an expanded row has a second line worth drawing: the
+// rest of a wrapped name, a branch, or a folder other than home.
+func (v View) rowLines(r Row) int {
+	nameW, restW := expandedWidths(r, v.inner())
+	if Width(sanitize(r.Name)) > nameW || detailText(r, restW) != "" {
+		return 2
+	}
+	return 1
+}
+
+// rowExpanded is `▌12● name     ⌁ B` over the folder/branch. A name too
 // long for the first line wraps onto the second at a word boundary
 // (replacing folder/branch) and is cut with … only past that. With one
-// line per row (two != true) the name is cut on the first.
+// line for the row (two != true) the name is cut on the first.
 func (v View) rowExpanded(i int, r Row, base string, w int, two bool) (string, string) {
 	bg := v.rowBg(i, r, base)
 	num, nameSt := v.rowStyles(i, r)
 	segs := v.prefix(r, num)
+	nameW, restW := expandedWidths(r, w)
 	// Second line: the bar, then text under the name.
-	l2 := []seg{bar(r.Active), {"    ", style{}}}
-	restW := max(0, w-prefixW-1)
-	detail := seg{Truncate(sanitize(r.Detail), restW), style{fg: Overlay0}}
+	l2 := []seg{bar(r.Active), {repeat(" ", prefixWidth(r)-1), style{}}}
+	detail := seg{detailText(r, restW), style{fg: Overlay1}}
 	if v.Edit != nil && v.Edit.Row == i {
 		segs = append(segs, editSegs(v.Edit, restW)...)
 		return line(w, bg, segs...), line(w, bg, append(l2, detail)...)
 	}
 	mk, mkW := marks(r)
-	nameW := max(0, w-prefixW-1-max(mkW, 1))
 	name := sanitize(r.Name)
 	first, rest := name, ""
 	if two {

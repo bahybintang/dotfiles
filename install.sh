@@ -244,6 +244,21 @@ install_tmux_sidebar() {
   fi
 }
 
+# Claude Code hooks that name tmux windows and badge them when Claude is done
+# or needs you. Merged into ~/.claude/settings.json; other settings are kept.
+install_claude_hooks() {
+  header "Claude Code hooks for tmux-sidebar"
+  if ! installed claude; then
+    skip "Claude Code not installed, hooks"
+    return 0
+  fi
+  if "$DOTFILES_DIR/tmux/sidebar/install-claude-hooks.sh" --apply; then
+    success "Claude hooks"
+  else
+    warn "Could not merge Claude hooks; run tmux/sidebar/install-claude-hooks.sh --apply"
+  fi
+}
+
 # ── Neovim ─────────────────────────────────────────────────────────────────────
 install_neovim() {
   header "Neovim"
@@ -518,6 +533,7 @@ main() {
     install_neovim
     install_lang_managers
     install_tmux_sidebar
+    install_claude_hooks
     install_cloud
     install_containers
     $opt_no_gui  || install_gui_apps

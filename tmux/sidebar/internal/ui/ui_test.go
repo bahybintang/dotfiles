@@ -10,9 +10,10 @@ func sample(width int) View {
 	return View{
 		Width: width, Height: 16, Session: "base", Hover: -1, DragFrom: -1, DragTo: -1,
 		Rows: []Row{
-			{ID: "@1", Index: 1, Name: "dotfiles", Detail: " main", Active: true, Dot: DotClaude},
-			{ID: "@2", Index: 2, Name: "k9s · prod-eu", Detail: "infra", Dot: DotBusy},
+			{ID: "@1", Index: 1, Name: "dotfiles", Branch: "main", Active: true, Dot: DotClaude},
+			{ID: "@2", Index: 2, Name: "k9s · prod-eu", Folder: "~/infra", Dot: DotBusy},
 			{ID: "@3", Index: 12, Name: "a very long window name indeed", Badge: "attention", Fallback: true, Dot: DotNeedsYou},
+			{ID: "@4", Index: 13, Name: "zsh"},
 		},
 		Attention: 1, Stale: 2, Clock: "09:41",
 	}
@@ -54,9 +55,10 @@ func TestRenderCollapsed(t *testing.T) {
 	p := plain(Render(sample(CollapsedWidth)))
 	want := []string{
 		"                ",
-		"▌1 ● dotfiles   ",
-		" 2 ⠋ k9s · pr…  ",
-		"12 ● a very l… !",
+		"▌ 1● dotfiles   ",
+		"  2⠋ k9s · prod…",
+		" 12● a very lo…!",
+		" 13  zsh        ",
 		"   + new        ",
 	}
 	for i, w := range want {
@@ -73,25 +75,79 @@ func TestRenderCollapsed(t *testing.T) {
 	}
 }
 
+// The name runs to the last column without a badge, to the one before it
+// with one; the fallback marker never shows on the rail.
 func TestCollapsedBadgePrecedence(t *testing.T) {
 	cases := []struct {
 		badge    string
 		fallback bool
 		want     string
 	}{
-		{"attention", true, "!"},
-		{"done", true, "✓"},
-		{"attention", false, "!"},
-		{"", true, "⌁"},
-		{"", false, " "},
+		{"attention", true, "  2⠋ k9s · pro…!"},
+		{"done", true, "  2⠋ k9s · pro…✓"},
+		{"attention", false, "  2⠋ k9s · pro…!"},
+		{"", true, "  2⠋ k9s · prod…"},
+		{"", false, "  2⠋ k9s · prod…"},
 	}
 	for _, c := range cases {
 		v := sample(CollapsedWidth)
 		v.Rows[1].Badge, v.Rows[1].Fallback = c.badge, c.fallback
-		l := plain(Render(v))[2]
-		if !strings.HasSuffix(l, " "+c.want) || Width(l) != CollapsedWidth {
-			t.Errorf("badge=%q fallback=%v: %q, want mark %q", c.badge, c.fallback, l, c.want)
+		if l := plain(Render(v))[2]; l != c.want {
+			t.Errorf("badge=%q fallback=%v: %q, want %q", c.badge, c.fallback, l, c.want)
 		}
+	}
+	// A short name is padded so the badge stays in the last column.
+	v := sample(CollapsedWidth)
+	v.Rows[3].Badge = "done"
+	if l := plain(Render(v))[4]; l != " 13  zsh       ✓" {
+		t.Errorf("short name with badge %q", l)
+	}
+}
+
+// One position, one glyph per state, in both widths: blank for a shell.
+func TestStatusGlyphs(t *testing.T) {
+	cases := []struct {
+		dot   Dot
+		glyph string
+		fg    string
+	}{
+		{DotShell, " ", ""},
+		{DotClaude, "●", Lavender},
+		{DotNeedsYou, "●", Yellow},
+		{DotBusy, "⠙", Peach},
+	}
+	for _, c := range cases {
+		for _, w := range []int{CollapsedWidth, ExpandedWidth} {
+			v := sample(w)
+			v.Spin = 1
+			v.Rows[3].Dot = c.dot
+			y := Layout(v).RowY[3]
+			l := plain(Render(v))[y]
+			if got := string([]rune(l)[3]); got != c.glyph {
+				t.Errorf("w=%d dot=%d: column 3 %q, want %q (%q)", w, c.dot, got, c.glyph, l)
+			}
+		}
+		if g, fg := dotGlyph(Row{Dot: c.dot}, 1); g != c.glyph || fg != c.fg {
+			t.Errorf("dot=%d: %q %q, want %q %q", c.dot, g, fg, c.glyph, c.fg)
+		}
+	}
+}
+
+// A number of three digits pushes the row instead of being cut.
+func TestLongWindowNumber(t *testing.T) {
+	for _, w := range []int{CollapsedWidth, ExpandedWidth} {
+		v := sample(w)
+		v.Rows[3].Index, v.Rows[3].Badge = 104, "done"
+		y := Layout(v).RowY[3]
+		l := plain(Render(v))[y]
+		if !strings.HasPrefix(l, " 104  zsh") || Width(l) != w {
+			t.Errorf("w=%d: %q (%d cells)", w, l, Width(l))
+		}
+	}
+	v := sample(CollapsedWidth)
+	v.Rows[1].Index = 100
+	if l := plain(Render(v))[2]; l != " 100⠋ k9s · pro…" {
+		t.Errorf("pushed name %q", l)
 	}
 }
 
@@ -99,14 +155,19 @@ func TestCollapsedTruncatesWideNames(t *testing.T) {
 	v := sample(CollapsedWidth)
 	v.Rows[0].Name = "日本語のウィンドウ"
 	v.Rows[1].Name = "🚀🚀🚀🚀🚀🚀"
+	v.Rows[1].Badge = "done"
 	p := plain(Render(v))
 	for _, i := range []int{1, 2} {
 		if Width(p[i]) != CollapsedWidth || !strings.Contains(p[i], "…") {
 			t.Errorf("line %d %q (%d cells)", i, p[i], Width(p[i]))
 		}
 	}
-	if p[1] != "▌1 ● 日本語の…  " {
+	if p[1] != "▌ 1● 日本語のウ…" {
 		t.Errorf("wide name %q", p[1])
+	}
+	// A wide character that would straddle the badge column moves out.
+	if p[2] != "  2⠋ 🚀🚀🚀🚀… ✓" {
+		t.Errorf("wide name with badge %q", p[2])
 	}
 }
 
@@ -137,17 +198,22 @@ func TestFooterFitting(t *testing.T) {
 	}
 }
 
+// A row takes a second line only for a branch, a folder or the rest of
+// its name; no blank lines between rows.
 func TestRenderExpanded(t *testing.T) {
 	p := plain(Render(sample(ExpandedWidth)))
-	want := map[int]string{
-		1: "▌1 ● dotfiles                  │",
-		2: "▌    \ue0a0 main                    │",
-		3: " 2 ⠋ k9s · prod-eu             │",
-		4: "     infra                     │",
+	want := []string{
+		"                               │",
+		"▌ 1● dotfiles                  │",
+		"▌    on main                   │",
+		"  2⠋ k9s · prod-eu             │",
+		"     ~/infra                   │",
 		// Wrapped at a word boundary; marks right-aligned.
-		5: "12 ● a very long window     ⌁ !│",
-		6: "     name indeed               │",
-		7: "   + new window                │",
+		" 12● a very long window     ⌁ !│",
+		"     name indeed               │",
+		" 13  zsh                       │",
+		"   + new window                │",
+		"                               │",
 	}
 	for i, w := range want {
 		if p[i] != w {
@@ -157,6 +223,60 @@ func TestRenderExpanded(t *testing.T) {
 	last := p[len(p)-1]
 	if !strings.Contains(last, "base") || !strings.Contains(last, "⚠ 2") || !strings.Contains(last, "! 1") || !strings.Contains(last, "09:41") {
 		t.Errorf("footer %q", last)
+	}
+}
+
+func TestExpandedDetail(t *testing.T) {
+	cases := []struct {
+		branch, folder string
+		lines          int
+		want           string
+	}{
+		{"", "", 1, ""}, // home
+		{"feat/x", "", 2, "     on feat/x                 "},
+		{"", "/var/log", 2, "     /var/log                  "},
+		{"", "~/Documents/Personal/Repositories/knowledge", 2, "     …/Repositories/knowledge  "},
+		{"", "~/averyveryveryveryverylongfoldername", 2, "     …eryveryverylongfoldername"},
+		{"feature/a-really-long-branch-name", "", 2, "     on feature/a-really-long-…"},
+	}
+	for _, c := range cases {
+		v := sample(ExpandedWidth)
+		v.Pinned = true
+		v.Rows[3].Branch, v.Rows[3].Folder = c.branch, c.folder
+		g := Layout(v)
+		if g.RowH[3] != c.lines {
+			t.Errorf("%+v: %d lines", c, g.RowH[3])
+			continue
+		}
+		p := plain(Render(v))
+		if c.lines == 2 && p[g.RowY[3]+1] != c.want+" " {
+			t.Errorf("%+v: detail %q, want %q", c, p[g.RowY[3]+1], c.want+" ")
+		}
+		if g.PlusY != g.RowY[3]+c.lines {
+			t.Errorf("%+v: + at %d after row at %d", c, g.PlusY, g.RowY[3])
+		}
+	}
+}
+
+func TestTruncateLeft(t *testing.T) {
+	cases := []struct {
+		s    string
+		w    int
+		want string
+	}{
+		{"~/src", 10, "~/src"},
+		{"~/a/b/c/deep", 8, "…/c/deep"},
+		{"~/a/b/c/deep", 6, "…/deep"},
+		{"~/a/b/c/deep", 4, "…eep"},
+		{"/日本語/フォルダ", 10, "…/フォルダ"},
+		{"/日本語/フォルダ", 9, "…フォルダ"}, // no room for the "/"
+		{"anything", 0, ""},
+	}
+	for _, c := range cases {
+		got := TruncateLeft(c.s, c.w)
+		if got != c.want || Width(got) > c.w {
+			t.Errorf("TruncateLeft(%q,%d) = %q, want %q", c.s, c.w, got, c.want)
+		}
 	}
 }
 
@@ -221,8 +341,17 @@ func TestExpandedCrowdedCutsOnOneLine(t *testing.T) {
 	v := sample(ExpandedWidth)
 	v.Height = 8
 	p := plain(Render(v))
-	if !strings.HasPrefix(p[3], "12 ● a very long window na…") {
-		t.Errorf("crowded row %q", p[3])
+	want := []string{
+		"▌ 1● dotfiles                  │",
+		"  2⠋ k9s · prod-eu             │",
+		" 12● a very long window na… ⌁ !│",
+		" 13  zsh                       │",
+		"   + new window                │",
+	}
+	for i, w := range want {
+		if p[i+1] != w {
+			t.Errorf("line %d = %q, want %q", i+1, p[i+1], w)
+		}
 	}
 }
 
@@ -238,17 +367,25 @@ func TestPinnedHasNoEdge(t *testing.T) {
 
 func TestLayoutRowHeights(t *testing.T) {
 	c, e := Layout(sample(CollapsedWidth)), Layout(sample(ExpandedWidth))
-	if c.RowH != 1 || e.RowH != 2 {
-		t.Fatalf("RowH collapsed %d expanded %d", c.RowH, e.RowH)
+	if fmt.Sprint(c.RowY, c.RowH) != "[1 2 3 4] [1 1 1 1]" || c.PlusY != 5 {
+		t.Errorf("collapsed %v %v plus %d", c.RowY, c.RowH, c.PlusY)
 	}
-	if fmt.Sprint(c.RowY) != "[1 2 3]" || c.PlusY != 4 {
-		t.Errorf("collapsed %v plus %d", c.RowY, c.PlusY)
-	}
-	if fmt.Sprint(e.RowY) != "[1 3 5]" || e.PlusY != 7 {
-		t.Errorf("expanded %v plus %d", e.RowY, e.PlusY)
+	if fmt.Sprint(e.RowY, e.RowH) != "[1 3 5 7] [2 2 2 1]" || e.PlusY != 8 {
+		t.Errorf("expanded %v %v plus %d", e.RowY, e.RowH, e.PlusY)
 	}
 	if c.FooterY != 14 || e.FooterY != 14 {
 		t.Errorf("footer %d %d", c.FooterY, e.FooterY)
+	}
+	// Pinned rows are one cell wider: a name that wraps under the overlay
+	// edge can fit on one line.
+	v := sample(ExpandedWidth)
+	v.Rows[3].Name = "exactly twenty-five cells"
+	if got := Layout(v).RowH[3]; got != 2 {
+		t.Errorf("overlay: %d lines", got)
+	}
+	v.Pinned = true
+	if got := Layout(v).RowH[3]; got != 1 {
+		t.Errorf("pinned: %d lines", got)
 	}
 }
 
@@ -259,10 +396,12 @@ func TestHitTest(t *testing.T) {
 	}
 	modes := map[int][]tc{
 		CollapsedWidth: {
-			{0, Hit{}}, {1, Hit{HitRow, 0}}, {2, Hit{HitRow, 1}}, {3, Hit{HitRow, 2}}, {4, Hit{HitPlus, -1}}, {5, Hit{}}, {15, Hit{}},
+			{0, Hit{}}, {1, Hit{HitRow, 0}}, {2, Hit{HitRow, 1}}, {3, Hit{HitRow, 2}}, {4, Hit{HitRow, 3}}, {5, Hit{HitPlus, -1}}, {6, Hit{}}, {15, Hit{}},
 		},
+		// Rows of 2, 2, 2 and 1 lines.
 		ExpandedWidth: {
-			{0, Hit{}}, {1, Hit{HitRow, 0}}, {2, Hit{HitRow, 0}}, {3, Hit{HitRow, 1}}, {4, Hit{HitRow, 1}}, {6, Hit{HitRow, 2}}, {7, Hit{HitPlus, -1}}, {8, Hit{}}, {15, Hit{}},
+			{0, Hit{}}, {1, Hit{HitRow, 0}}, {2, Hit{HitRow, 0}}, {3, Hit{HitRow, 1}}, {4, Hit{HitRow, 1}}, {6, Hit{HitRow, 2}},
+			{7, Hit{HitRow, 3}}, {8, Hit{HitPlus, -1}}, {9, Hit{}}, {15, Hit{}},
 		},
 	}
 	for w, cases := range modes {
@@ -275,17 +414,33 @@ func TestHitTest(t *testing.T) {
 			}
 		}
 	}
+	// A one-line row between two-line ones.
+	v := sample(ExpandedWidth)
+	v.Rows[1].Folder = ""
+	for y, want := range map[int]Hit{2: {HitRow, 0}, 3: {HitRow, 1}, 4: {HitRow, 2}, 5: {HitRow, 2}, 6: {HitRow, 3}, 7: {HitPlus, -1}} {
+		if got := HitTest(v, 5, y); got != want {
+			t.Errorf("mixed y=%d got %+v want %+v", y, got, want)
+		}
+	}
 }
 
 func TestHitTestCrowded(t *testing.T) {
 	v := sample(ExpandedWidth)
-	v.Height = 8 // footer at 6: 4 lines for 3 rows and "+", one line each
+	v.Height = 9 // footer at 7: 5 lines for 7 lines of rows: one line each
 	g := Layout(v)
-	if g.RowH != 1 || fmt.Sprint(g.RowY) != "[1 2 3]" || g.PlusY != 4 {
+	if fmt.Sprint(g.RowY, g.RowH) != "[1 2 3 4] [1 1 1 1]" || g.PlusY != 5 {
 		t.Fatalf("geometry %+v", g)
 	}
 	if got := HitTest(v, 3, 2); got != (Hit{HitRow, 1}) {
 		t.Errorf("got %+v", got)
+	}
+	v.Height = 11 // footer at 9: 7 lines for 2+2+2+1, and "+"
+	if g := Layout(v); fmt.Sprint(g.RowH) != "[2 2 2 1]" || g.PlusY != 8 {
+		t.Fatalf("exact geometry %+v", g)
+	}
+	v.Height = 10 // one line short: back to one line each
+	if g := Layout(v); fmt.Sprint(g.RowH) != "[1 1 1 1]" {
+		t.Fatalf("one short geometry %+v", g)
 	}
 	v.Height = 5 // footer at 3: rows 0 and 1, no "+"
 	g = Layout(v)
@@ -374,5 +529,27 @@ func TestParseSplitUTF8(t *testing.T) {
 	evs, _ = Parse(append(rest, b[1:]...))
 	if len(evs) != 1 || evs[0].Key.Rune != 'é' {
 		t.Fatal("not reassembled")
+	}
+}
+
+// Every line is exactly the pane width, whatever the names, numbers,
+// marks and details, in every mode and with the rows crowded or not.
+func TestRenderWidthsStress(t *testing.T) {
+	rows := []Row{
+		{Index: 7, Name: "🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀", Badge: "done", Fallback: true, Dot: DotBusy, Folder: "~/日本語/フォルダ/とても/長い/パス"},
+		{Index: 123, Name: "日本語のウィンドウ名前がとても長い", Badge: "attention", Dot: DotNeedsYou, Branch: "🚀-release/日本"},
+		{Index: 42, Name: "x", Active: true, Fallback: true, Dot: DotClaude},
+	}
+	for _, w := range []int{CollapsedWidth, ExpandedWidth} {
+		for _, pinned := range []bool{false, true} {
+			for _, h := range []int{4, 7, 16} {
+				v := View{Width: w, Height: h, Rows: rows, Session: "s", Hover: 1, DragFrom: -1, DragTo: -1, Pinned: pinned}
+				for i, l := range plain(Render(v)) {
+					if Width(l) != w {
+						t.Errorf("w=%d pinned=%v h=%d line %d is %d cells: %q", w, pinned, h, i, Width(l), l)
+					}
+				}
+			}
+		}
 	}
 }
