@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"strconv"
 	"time"
 
@@ -93,6 +94,13 @@ func (s *Sidebar) adoptDrag() {
 func (s *Sidebar) onDragSettled() {
 	s.dragging, s.dragT = false, nil
 	if !s.pinned {
+		// Released inside the hysteresis band: back to the rail's width,
+		// which reconcile skipped while the drag was going on.
+		if active := s.snap.ActiveWindow(); active != nil {
+			if sp := s.snap.RolePanes(active.ID, RoleSpacer); len(sp) > 0 && sp[0].Width != s.spacerWidth() {
+				s.tm.Run(fmt.Sprintf("resize-pane -t %s -x %d", sp[0].ID, s.spacerWidth()))
+			}
+		}
 		return
 	}
 	w := min(max(s.expW, minWidth), maxWidth)

@@ -1204,7 +1204,9 @@ func (s *Sidebar) reconcile() bool {
 		for _, sp := range spacers[1:] {
 			cmds = append(cmds, "kill-pane -t "+sp.ID)
 		}
-		if spacers[0].Width != s.spacerWidth() {
+		// Mid-drag the user owns the active spacer's width: resizing it back
+		// would end tmux's border drag (onDragSettled snaps it afterwards).
+		if spacers[0].Width != s.spacerWidth() && !(s.dragging && w.ID == active.ID) {
 			cmds = append(cmds, fmt.Sprintf("resize-pane -t %s -x %d", spacers[0].ID, s.spacerWidth()))
 		}
 	}
