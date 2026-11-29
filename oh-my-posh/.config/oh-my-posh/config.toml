@@ -3,9 +3,25 @@ version                = 3
 final_space            = true
 
 [palettes]
-template = 'material'
+template = 'catppuccin_mocha'
 
   [palettes.list]
+    # Catppuccin Mocha, official hexes from github.com/catppuccin/palette (palette.json):
+    # black=surface1 blue=blue cyan=sky green=green magenta=pink orange=peach
+    # pink=pink purple=mauve red=red white=text yellow=yellow
+    [palettes.list.catppuccin_mocha]
+    black   = '#45475A'
+    blue    = '#89B4FA'
+    cyan    = '#89DCEB'
+    green   = '#A6E3A1'
+    magenta = '#F5C2E7'
+    orange  = '#FAB387'
+    pink    = '#F5C2E7'
+    purple  = '#CBA6F7'
+    red     = '#F38BA8'
+    white   = '#CDD6F4'
+    yellow  = '#F9E2AF'
+
     [palettes.list.dracula]
     black   = '#44475A'
     blue    = '#9C6FCF'
@@ -178,7 +194,7 @@ alignment = 'right'
   [[blocks.segments]]
   style      = 'diamond'
   template   = '{{ if .SSHSession }} {{ .UserName }}@{{ .HostName }}{{ end }}'
-  foreground = '#ffffff'
+  foreground = 'p:white'
   type       = 'session'
 
 [[blocks]]
@@ -197,7 +213,7 @@ overflow = 'hidden'
 
   [[blocks.segments]]
   style = 'plain'
-  foreground = '#ffffff'
+  foreground = 'p:white'
   type = 'status'
   foreground_templates = [
     '{{if gt .Code 0}}p:red{{end}}',

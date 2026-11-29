@@ -19,6 +19,7 @@ export USE_GKE_GCLOUD_AUTH_PLUGIN=True
 export VISUAL="nvim"
 export EDITOR="$VISUAL"
 export TG_PROVIDER_CACHE=1
+export BAT_THEME="Catppuccin Mocha"  # built into bat >= 0.25
 
 # PATH exports
 export PATH="$HOME/gems/bin:$PATH"

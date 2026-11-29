@@ -75,9 +75,17 @@ zstyle ':completion:*:descriptions' format '[%d]'
   # export FZF_DEFAULT_OPTS='--height 40% --layout reverse --border'
 # fi
 # zstyle ':fzf-tab:*' popup-min-size 60 12
-export FZF_DEFAULT_OPTS='--height 40% --layout reverse --border'
+# Catppuccin Mocha colours: github.com/catppuccin/fzf themes/catppuccin-fzf-mocha.sh
+export FZF_DEFAULT_OPTS="--height 40% --layout reverse --border \
+--color=bg+:#313244,bg:#1E1E2E,spinner:#F5E0DC,hl:#F38BA8 \
+--color=fg:#CDD6F4,header:#F38BA8,info:#CBA6F7,pointer:#F5E0DC \
+--color=marker:#B4BEFE,fg+:#CDD6F4,prompt:#CBA6F7,hl+:#F38BA8 \
+--color=selected-bg:#45475A \
+--color=border:#6C7086,label:#CDD6F4"
 zstyle ':fzf-tab:complete:cd:*' fzf-preview 'eza -1 --color=always $realpath'
 zstyle ':fzf-tab:*' switch-group '<' '>'
+# fzf-tab ignores FZF_DEFAULT_OPTS; give it the same colours only
+zstyle ':fzf-tab:*' fzf-flags ${(M)${(z)FZF_DEFAULT_OPTS}:#--color=*}
 export FZF_CTRL_R_OPTS="--reverse"
 
 # IBeam cursor
@@ -87,8 +95,6 @@ export FZF_CTRL_R_OPTS="--reverse"
 # [ -r $ZSH/custom/themes/powerlevel10k/powerlevel10k.zsh-theme ] && . $ZSH/custom/themes/powerlevel10k/powerlevel10k.zsh-theme
 # [ -r ~/.p10k.zsh ] && . ~/.p10k.zsh
 
-# Custom aliases
-[ -r ~/.zsh_aliases ] && . ~/.zsh_aliases
 
 # Custom secrets
 [ -r ~/.zsh_secrets ] && . ~/.zsh_secrets
@@ -98,6 +104,9 @@ export FZF_CTRL_R_OPTS="--reverse"
 
 # Custom exports
 [ -r ~/.zsh_exports ] && . ~/.zsh_exports
+
+# Custom aliases (after exports: brew shellenv there puts eza on PATH on Linux)
+[ -r ~/.zsh_aliases ] && . ~/.zsh_aliases
 fpath+=${ZDOTDIR:-~}/.zsh_functions
 
 # Custom completions

@@ -5,3 +5,7 @@ background-opacity = 1
 theme = Catppuccin Mocha
 cursor-style = "bar"
 keybind = global:cmd+shift+space=toggle_quick_terminal
+window-padding-x = 6
+window-padding-y = 6
+macos-titlebar-style = hidden
+mouse-hide-while-typing = true

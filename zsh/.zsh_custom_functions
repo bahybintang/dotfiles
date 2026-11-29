@@ -24,7 +24,7 @@ cladd() {
   if [ -f "$TARGET_KUBECONFIG" ]; then
     cp "$TARGET_KUBECONFIG" "${TARGET_KUBECONFIG}.backup-$(date +%s)"
     # Keep only last 5 backups
-    ls -t "${TARGET_KUBECONFIG}.backup-"* 2>/dev/null | tail -n +6 | xargs -r rm
+    command ls -t "${TARGET_KUBECONFIG}.backup-"* 2>/dev/null | tail -n +6 | xargs -r rm
     echo "✓ Backed up existing kubeconfig"
   fi
   
