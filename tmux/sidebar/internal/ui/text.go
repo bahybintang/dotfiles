@@ -1,0 +1,172 @@
+package ui
+
+import (
+	"strconv"
+	"strings"
+	"unicode"
+)
+
+// RuneWidth is the terminal cell width of r (0, 1 or 2). Nerd Font glyphs
+// live in the private use area and count as one cell.
+func RuneWidth(r rune) int {
+	switch {
+	case r == 0 || r == 0x200b || r == 0xfe0f || unicode.Is(unicode.Mn, r):
+		return 0
+	case r < 0x1100:
+		return 1
+	case r <= 0x115f,
+		r >= 0x2e80 && r <= 0xa4cf && r != 0x303f,
+		r >= 0xac00 && r <= 0xd7a3,
+		r >= 0xf900 && r <= 0xfaff,
+		r >= 0xfe30 && r <= 0xfe4f,
+		r >= 0xff00 && r <= 0xff60,
+		r >= 0xffe0 && r <= 0xffe6,
+		r >= 0x1f300 && r <= 0x1f64f,
+		r >= 0x1f900 && r <= 0x1f9ff,
+		r >= 0x20000 && r <= 0x3fffd:
+		return 2
+	}
+	return 1
+}
+
+// Width is the cell width of s.
+func Width(s string) int {
+	n := 0
+	for _, r := range s {
+		n += RuneWidth(r)
+	}
+	return n
+}
+
+// Truncate cuts s to at most w cells, ending in "…" when cut.
+func Truncate(s string, w int) string {
+	if w <= 0 {
+		return ""
+	}
+	if Width(s) <= w {
+		return s
+	}
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		rw := RuneWidth(r)
+		if n+rw > w-1 {
+			break
+		}
+		b.WriteRune(r)
+		n += rw
+	}
+	b.WriteRune('…')
+	return b.String()
+}
+
+// sanitize drops control characters so a window name cannot inject escapes.
+func sanitize(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// style is one run of text with colours ("" = inherit the line's).
+type style struct {
+	fg, bg    string
+	bold, dim bool
+	underline bool
+	reverse   bool
+}
+
+type seg struct {
+	text string
+	st   style
+}
+
+func sgr(b *strings.Builder, st style, lineBg string) {
+	b.WriteString("\x1b[0")
+	if st.bold {
+		b.WriteString(";1")
+	}
+	if st.dim {
+		b.WriteString(";2")
+	}
+	if st.underline {
+		b.WriteString(";4")
+	}
+	if st.reverse {
+		b.WriteString(";7")
+	}
+	if st.fg != "" {
+		r, g, bb := rgb(st.fg)
+		b.WriteString(";38;2;" + strconv.Itoa(r) + ";" + strconv.Itoa(g) + ";" + strconv.Itoa(bb))
+	}
+	bg := st.bg
+	if bg == "" {
+		bg = lineBg
+	}
+	if bg != "" {
+		r, g, bb := rgb(bg)
+		b.WriteString(";48;2;" + strconv.Itoa(r) + ";" + strconv.Itoa(g) + ";" + strconv.Itoa(bb))
+	}
+	b.WriteByte('m')
+}
+
+// line renders segments into exactly width cells on background bg.
+func line(width int, bg string, segs ...seg) string {
+	var b strings.Builder
+	used := 0
+	for _, s := range segs {
+		if used >= width {
+			break
+		}
+		t := s.text
+		if w := Width(t); used+w > width {
+			t = Truncate(t, width-used)
+		}
+		sgr(&b, s.st, bg)
+		b.WriteString(t)
+		used += Width(t)
+	}
+	if used < width {
+		sgr(&b, style{}, bg)
+		b.WriteString(strings.Repeat(" ", width-used))
+	}
+	b.WriteString("\x1b[0m")
+	return b.String()
+}
+
+// pad returns s padded with spaces (or truncated) to exactly w cells.
+func pad(s string, w int) string {
+	s = Truncate(s, w)
+	if d := w - Width(s); d > 0 {
+		s += strings.Repeat(" ", d)
+	}
+	return s
+}
+
+// padLeft right-aligns s in w cells.
+func padLeft(s string, w int) string {
+	s = Truncate(s, w)
+	if d := w - Width(s); d > 0 {
+		s = strings.Repeat(" ", d) + s
+	}
+	return s
+}
+
+// StripANSI removes SGR sequences (tests, capture comparisons).
+func StripANSI(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
+			j := i + 2
+			for j < len(s) && (s[j] < 0x40 || s[j] > 0x7e) {
+				j++
+			}
+			i = j
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}

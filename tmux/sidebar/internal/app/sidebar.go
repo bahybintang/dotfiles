@@ -1,0 +1,737 @@
+package app
+
+import (
+	"fmt"
+	"os"
+	"os/signal"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/claude"
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/ipc"
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/tmux"
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/ui"
+)
+
+const (
+	RailWidth     = 3
+	ExpandedWidth = 24
+	collapseAfter = 1500 * time.Millisecond
+	doubleClick   = 400 * time.Millisecond
+	spinEvery     = 120 * time.Millisecond
+	flashFor      = time.Second
+)
+
+type press struct {
+	hit    ui.Hit
+	button int
+}
+
+type menuReq struct{ row, x, y int }
+
+type click struct {
+	row string // window id
+	at  time.Time
+}
+
+// Sidebar is the process running in the sidebar pane.
+type Sidebar struct {
+	sid, self, exe string
+	sessName       string
+	ctl            *tmux.Control
+	term           *ui.Term
+	sock           *ipc.Conn
+	sockPath       string
+	watcher        *claude.Watcher
+	stale          *claude.StaleChecker
+	home           string
+
+	w, h       int
+	snap       Snapshot
+	rows       []ui.Row
+	sessions   []claude.Session
+	staleN     int
+	lastActive map[string]string
+	badges     map[string]string
+	borderSync bool
+
+	expanded, pinned bool
+	lastMouse        time.Time
+	hover            int
+	hoverPlus        bool
+	pressed          *press
+	dragTo           int
+	lastClick        click
+	edit             *ui.Edit
+	editWin          string
+	flash            string
+	menuReq          *menuReq
+	menuOpen         bool // a menu may be on screen: do not collapse under it
+	spin             int
+
+	collapseC chan struct{}
+	flashC    chan struct{}
+	minuteC   chan struct{}
+	resolvedC chan struct{}
+	collapseT *time.Timer
+	flashT    *time.Timer
+	spinT     *time.Ticker
+	quit      bool
+}
+
+// RunUI is `tmux-sidebar ui <session-id>`.
+func RunUI(args []string) int {
+	if len(args) < 1 {
+		fmt.Fprintln(os.Stderr, "usage: tmux-sidebar ui <session-id>")
+		return 2
+	}
+	s := &Sidebar{
+		sid:        args[0],
+		self:       os.Getenv("TMUX_PANE"),
+		lastActive: map[string]string{},
+		badges:     map[string]string{},
+		hover:      -1,
+		dragTo:     -1,
+		collapseC:  make(chan struct{}, 1),
+		flashC:     make(chan struct{}, 1),
+		minuteC:    make(chan struct{}, 1),
+		resolvedC:  make(chan struct{}, 1),
+	}
+	s.exe, _ = os.Executable()
+	s.home, _ = os.UserHomeDir()
+	return s.run()
+}
+
+func signal1(c chan struct{}) {
+	select {
+	case c <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Sidebar) run() (code int) {
+	defer func() {
+		if r := recover(); r != nil {
+			buf := make([]byte, 8192)
+			buf = buf[:runtime.Stack(buf, false)]
+			logf("panic: %v\n%s", r, buf)
+			code = 1
+		}
+		s.cleanup()
+	}()
+	var err error
+	if s.term, err = ui.Open(); err != nil {
+		logf("terminal: %v", err)
+		return 1
+	}
+	s.w, s.h = s.term.Size()
+	if s.ctl, err = tmux.Dial(s.sid); err != nil {
+		logf("control: %v", err)
+		return 1
+	}
+	s.sockPath = ipc.Path(ipc.ServerKey(tmux.SocketPath()), s.sid)
+	if s.sock, err = ipc.Listen(s.sockPath); err != nil {
+		logf("socket: %v", err)
+	}
+	s.stale = claude.NewStaleChecker()
+	if w, err := claude.Watch(claude.Dir()); err == nil {
+		s.watcher = w
+	}
+	s.init()
+
+	inputC := make(chan []byte, 16)
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, err := s.term.Read(buf)
+			if err != nil {
+				close(inputC)
+				return
+			}
+			b := make([]byte, n)
+			copy(b, buf[:n])
+			inputC <- b
+		}
+	}()
+	msgC := make(chan string, 32)
+	if s.sock != nil {
+		go func() {
+			buf := make([]byte, 1024)
+			for {
+				n, err := s.sock.Read(buf)
+				if err != nil {
+					return
+				}
+				msgC <- string(buf[:n])
+			}
+		}()
+	}
+	sigC := make(chan os.Signal, 4)
+	signal.Notify(sigC, syscall.SIGWINCH, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)
+	var watchC chan struct{}
+	if s.watcher != nil {
+		watchC = s.watcher.C
+	}
+	s.scheduleMinute()
+	var rest []byte
+
+	s.reloadClaude()
+	s.sync()
+	s.render()
+	for !s.quit {
+		var spinC <-chan time.Time
+		if s.spinT != nil {
+			spinC = s.spinT.C
+		}
+		dirty := false
+		select {
+		case ev := <-s.ctl.Events:
+			dirty = s.onEvent(ev)
+			// Coalesce a burst (window switch = several notifications).
+			for more := true; more; {
+				select {
+				case ev := <-s.ctl.Events:
+					dirty = s.onEvent(ev) || dirty
+				default:
+					more = false
+				}
+			}
+		case <-s.ctl.Done:
+			return 0
+		case m := <-msgC:
+			dirty = s.onMessage(strings.TrimSpace(m))
+		case b, ok := <-inputC:
+			if !ok {
+				return 0
+			}
+			var evs []ui.Input
+			evs, rest = ui.Parse(append(rest, b...))
+			for _, e := range evs {
+				if s.onInput(e) {
+					dirty = true
+				}
+			}
+		case sig := <-sigC:
+			if sig == syscall.SIGWINCH {
+				s.w, s.h = s.term.Size()
+				s.term.Invalidate()
+			} else {
+				return 0
+			}
+		case <-watchC:
+			s.reloadClaude()
+		case <-s.resolvedC:
+			s.staleN = s.stale.Count(s.sessions, nil)
+		case <-s.collapseC:
+			if s.expanded && !s.pinned && s.edit == nil && s.pressed == nil && !s.menuOpen && time.Since(s.lastMouse) >= collapseAfter-50*time.Millisecond {
+				s.expanded = false
+				s.hover, s.hoverPlus = -1, false
+				dirty = true
+			}
+		case <-s.flashC:
+			s.flash = ""
+		case <-s.minuteC:
+			s.onMinute()
+			s.scheduleMinute()
+		case <-spinC:
+			s.spin++
+		}
+		if dirty {
+			s.sync()
+		}
+		if r := s.menuReq; r != nil {
+			s.menuReq = nil
+			s.render()
+			s.menu(r.row, r.x, r.y)
+			s.menuOpen = true
+		}
+		s.render()
+	}
+	return 0
+}
+
+func logf(format string, a ...any) {
+	f, err := os.OpenFile(ipc.Dir()+"/sidebar.log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, time.Now().Format(time.RFC3339)+" "+format+"\n", a...)
+}
+
+func (s *Sidebar) init() {
+	out, _ := s.ctl.Run(
+		"display -p -t "+s.sid+" '#{session_name}\t#{@tmux_sidebar_pinned}'",
+		"show -gqv @pane_status_fmt",
+	)
+	if len(out) > 0 && len(out[0]) > 0 {
+		f := strings.SplitN(out[0][0], "\t", 2)
+		s.sessName = f[0]
+		s.pinned = len(f) > 1 && f[1] == "1"
+	}
+	s.borderSync = len(out) > 1 && len(out[1]) > 0 && out[1][0] != ""
+	s.expanded = s.pinned
+	if s.self != "" {
+		s.ctl.Run(
+			"set -p -t "+s.self+" @tmux_sidebar 1",
+			"set -p -t "+s.self+" @tmux_sidebar_role "+RoleSidebar,
+			"select-pane -t "+s.self+" -T tmux-sidebar",
+		)
+	}
+	// The binary owns the status bar: off while a sidebar runs (tmux.conf
+	// turns it back on when the last sidebar pane goes).
+	s.ctl.Run("set -g status off")
+}
+
+func (s *Sidebar) cleanup() {
+	if s.term != nil {
+		s.term.Close()
+	}
+	if s.sock != nil {
+		s.sock.Close()
+		os.Remove(s.sockPath)
+	}
+	if s.ctl != nil {
+		s.ctl.Close()
+	}
+	// Restore the status bar unless another session still has a sidebar.
+	out, err := tmux.Run("list-panes", "-a", "-F", "#{pane_id} #{@tmux_sidebar_role}")
+	if err != nil {
+		return
+	}
+	for _, l := range tmux.Lines(out) {
+		f := strings.Fields(l)
+		if len(f) == 2 && f[1] == RoleSidebar && f[0] != s.self {
+			return
+		}
+	}
+	tmux.Run("set", "-g", "status", "on")
+}
+
+func (s *Sidebar) scheduleMinute() {
+	now := time.Now()
+	next := now.Truncate(time.Minute).Add(time.Minute)
+	time.AfterFunc(next.Sub(now)+50*time.Millisecond, func() { signal1(s.minuteC) })
+}
+
+func (s *Sidebar) onMinute() {
+	if runtime.GOOS == "linux" {
+		s.reloadClaude() // no pid-exit events there
+	}
+	s.staleN = s.stale.Count(s.sessions, func() { signal1(s.resolvedC) })
+	// tmux-continuum autosaves from a #() in status-right, which never runs
+	// with the status bar off. Its script throttles itself.
+	cs := s.home + "/.tmux/plugins/tmux-continuum/scripts/continuum_save.sh"
+	if st, err := os.Stat(cs); err == nil && st.Mode()&0o111 != 0 {
+		s.ctl.Run("run -b " + tmux.Quote(tmux.ShellQuote(cs)))
+	}
+}
+
+func (s *Sidebar) reloadClaude() {
+	s.sessions = claude.Load(claude.Dir())
+	if s.watcher != nil {
+		pids := make([]int, 0, len(s.sessions))
+		for _, c := range s.sessions {
+			pids = append(pids, c.Pid)
+		}
+		s.watcher.WatchPids(pids)
+	}
+	s.staleN = s.stale.Count(s.sessions, func() { signal1(s.resolvedC) })
+	s.buildRows()
+}
+
+// onEvent reports whether tmux state must be reloaded.
+func (s *Sidebar) onEvent(ev tmux.Event) bool {
+	switch ev.Name {
+	case "output", "extended-output", "begin", "end":
+		return false
+	case "window-pane-changed":
+		if len(ev.Args) == 2 && ev.Args[1] != s.self {
+			if s.edit != nil {
+				s.edit, s.editWin = nil, ""
+			}
+			// A click in another pane collapses the overlay. Our own focus
+			// restore right after a sidebar click lands here too; the
+			// recent-mouse check tells them apart.
+			if s.expanded && !s.pinned && time.Since(s.lastMouse) > 300*time.Millisecond {
+				s.expanded = false
+			}
+		}
+	}
+	return true
+}
+
+func (s *Sidebar) onMessage(m string) bool {
+	f := strings.Fields(m)
+	s.menuOpen = false
+	if len(f) == 0 {
+		return false
+	}
+	switch f[0] {
+	case "quit":
+		s.quit = true
+		return false
+	case "pin":
+		s.pinned = !s.pinned
+		s.expanded = s.pinned
+		if s.pinned {
+			s.ctl.Run("set -t " + s.sid + " @tmux_sidebar_pinned 1")
+		} else {
+			s.ctl.Run("set -u -t " + s.sid + " @tmux_sidebar_pinned")
+		}
+	case "msg":
+		if len(f) >= 3 {
+			s.menuAction(f[1], f[2])
+		}
+	}
+	return true // "refresh" and anything else: reload
+}
+
+// sync reloads tmux state and fixes whatever drifted, at most a few rounds.
+func (s *Sidebar) sync() {
+	for i := 0; i < 4; i++ {
+		if !s.reload() {
+			return
+		}
+		if !s.reconcile() {
+			break
+		}
+	}
+	s.buildRows()
+}
+
+func (s *Sidebar) reload() bool {
+	out, err := s.ctl.Run(
+		"list-windows -t "+s.sid+" -F "+tmux.Quote(windowFormat),
+		"list-panes -s -t "+s.sid+" -F "+tmux.Quote(paneFormat),
+		"list-clients -t "+s.sid+" -F "+tmux.Quote(clientFormat),
+	)
+	if err != nil || len(out) < 3 {
+		logf("reload: %v", err)
+		if strings.Contains(fmt.Sprint(err), "can't find session") {
+			s.quit = true
+		}
+		return false
+	}
+	s.snap = ParseSnapshot(out[0], out[1], out[2])
+	for _, p := range s.snap.Panes {
+		if p.Active && p.Role == "" {
+			s.lastActive[p.Window] = p.ID
+		}
+	}
+	return true
+}
+
+func (s *Sidebar) width() int {
+	if s.expanded || s.pinned {
+		return ExpandedWidth
+	}
+	return RailWidth
+}
+
+func (s *Sidebar) spacerWidth() int {
+	if s.pinned {
+		return ExpandedWidth
+	}
+	return RailWidth
+}
+
+func (s *Sidebar) syncBorder(win string) string {
+	if !s.borderSync {
+		return ""
+	}
+	return "set -wF -t " + win + " pane-border-status '#{E:@pane_status_fmt}'"
+}
+
+// reconcile makes tmux match the desired layout. It returns true when it
+// changed something, so the caller reloads.
+func (s *Sidebar) reconcile() bool {
+	snap := s.snap
+	if len(snap.RealClients()) == 0 {
+		s.quit = true // detached: start brings us back on attach
+		return false
+	}
+	me := snap.Pane(s.self)
+	// Two sidebars after a start race: the older one (lower id) stays.
+	for _, p := range snap.RolePanes("", RoleSidebar) {
+		if p.ID != s.self && atoi(strings.TrimPrefix(p.ID, "%")) < atoi(strings.TrimPrefix(s.self, "%")) {
+			s.quit = true
+			s.ctl.Run("kill-pane -t " + s.self)
+			return false
+		}
+	}
+	active := snap.ActiveWindow()
+	if active == nil || me == nil {
+		return false
+	}
+	var cmds []string
+	for _, p := range snap.RolePanes("", RolePlaceholder) {
+		cmds = append(cmds, "kill-pane -t "+p.ID)
+	}
+	for _, w := range snap.Windows {
+		if len(snap.UserPanes(w.ID)) == 0 {
+			// Only our panes are left: the user closed their last pane.
+			// Close the window the way tmux would have.
+			if w.Active && len(snap.Windows) > 1 {
+				s.killActiveWindow(w.ID)
+				return true
+			}
+			cmds = append(cmds, "kill-window -t "+w.ID)
+			continue
+		}
+		if w.Zoomed {
+			continue
+		}
+		spacers := snap.RolePanes(w.ID, RoleSpacer)
+		if len(spacers) == 0 {
+			s.createSpacer(w.ID)
+			cmds = append(cmds, "") // force a reload
+			continue
+		}
+		for _, sp := range spacers[1:] {
+			cmds = append(cmds, "kill-pane -t "+sp.ID)
+		}
+		if spacers[0].Width != s.spacerWidth() {
+			cmds = append(cmds, fmt.Sprintf("resize-pane -t %s -x %d", spacers[0].ID, s.spacerWidth()))
+		}
+	}
+	if me.Window != active.ID {
+		s.follow(active)
+		return true
+	}
+	if active.Zoomed {
+		// Resizing or moving panes would unzoom the window.
+		return s.runAll(cmds)
+	}
+	if me.Width != s.width() || me.Height != active.Height {
+		cmds = append(cmds, fmt.Sprintf("resize-pane -t %s -x %d -y %d", s.self, s.width(), active.Height))
+		if s.width() > RailWidth {
+			cmds = append(cmds, "move-pane -P front -t "+s.self)
+		}
+	}
+	if me.Left != 0 || me.Top != 0 {
+		cmds = append(cmds, "move-pane -t "+s.self+" -X 0 -Y 0")
+	}
+	// Keyboard pane moves can land on the spacer (input disabled) or the
+	// sidebar; hand focus back to the user's pane.
+	for _, p := range snap.RolePanes(active.ID, RoleSpacer) {
+		if p.Active {
+			if t := s.focusTarget(active.ID); t != "" {
+				cmds = append(cmds, "select-pane -t "+t)
+			}
+		}
+	}
+	if me.Active && s.edit == nil {
+		if t := s.focusTarget(active.ID); t != "" {
+			cmds = append(cmds, "select-pane -t "+t)
+		}
+	}
+	// Badges clear on visiting the window (only while someone is looking).
+	if active.Badge != "" && snap.Focused() {
+		cmds = append(cmds, "set -wu -t "+active.ID+" @badge")
+	}
+	return s.runAll(cmds)
+}
+
+func (s *Sidebar) runAll(cmds []string) bool {
+	changed := false
+	var real []string
+	for _, c := range cmds {
+		changed = true
+		if c != "" {
+			real = append(real, c)
+		}
+	}
+	if len(real) > 0 {
+		if _, err := s.ctl.Run(real...); err != nil {
+			logf("reconcile: %v (%s)", err, strings.Join(real, " ; "))
+		}
+	}
+	return changed
+}
+
+func (s *Sidebar) focusTarget(win string) string {
+	users := s.snap.UserPanes(win)
+	if id := s.lastActive[win]; id != "" {
+		for _, p := range users {
+			if p.ID == id {
+				return id
+			}
+		}
+	}
+	if len(users) > 0 {
+		return users[0].ID
+	}
+	return ""
+}
+
+func (s *Sidebar) createSpacer(win string) {
+	users := s.snap.UserPanes(win)
+	if len(users) == 0 {
+		return
+	}
+	out, err := s.ctl.Run(fmt.Sprintf("split-window -hbfdI -l %d -t %s -P -F '#{pane_id}'", s.spacerWidth(), users[0].ID))
+	if err != nil || len(out) == 0 || len(out[0]) == 0 {
+		logf("spacer: %v", err)
+		return
+	}
+	id := out[0][0]
+	cmds := []string{
+		"set -p -t " + id + " @tmux_sidebar 1",
+		"set -p -t " + id + " @tmux_sidebar_role " + RoleSpacer,
+		"select-pane -d -t " + id,
+	}
+	if c := s.syncBorder(win); c != "" {
+		cmds = append(cmds, c)
+	}
+	s.ctl.Run(cmds...)
+}
+
+// follow moves the sidebar into win without killing it: a floating
+// placeholder is created there, swapped with the sidebar, and the
+// placeholder (now in the old window) is killed. move-pane would tile the
+// pane and resize the user's panes twice.
+func (s *Sidebar) follow(win *Window) {
+	// Zoom survives only with -A (creating, or later killing, a plain
+	// floating pane in a zoomed window unzooms it) and swap-pane -Z.
+	out, err := s.ctl.Run(fmt.Sprintf("new-pane -dIA -B none -x %d -y %d -X 0 -Y 0 -t %s -P -F '#{pane_id}'", s.width(), win.Height, win.ID))
+	if err != nil || len(out) == 0 || len(out[0]) == 0 {
+		logf("follow: %v", err)
+		return
+	}
+	ph := out[0][0]
+	cmds := []string{
+		"set -p -t " + ph + " @tmux_sidebar 1",
+		"set -p -t " + ph + " @tmux_sidebar_role " + RolePlaceholder,
+		"swap-pane -dZ -s " + s.self + " -t " + ph,
+		"kill-pane -t " + ph,
+	}
+	// No border-status sync here: tmux.conf's after-kill-pane hook does it
+	// when the placeholder dies, and setting it on a zoomed window unzooms.
+	if _, err := s.ctl.Run(cmds...); err != nil {
+		logf("follow: %v", err)
+	}
+}
+
+// killActiveWindow closes the window the sidebar is in, moving the sidebar
+// out first so it survives.
+func (s *Sidebar) killActiveWindow(win string) {
+	var target *Window
+	for i := range s.snap.Windows {
+		w := &s.snap.Windows[i]
+		if w.ID == win {
+			continue
+		}
+		if w.Last || target == nil {
+			target = w
+		}
+	}
+	if target == nil {
+		s.ctl.Run("kill-window -t " + win)
+		return
+	}
+	s.ctl.Run("select-window -t " + target.ID)
+	s.follow(target)
+	s.ctl.Run("kill-window -t " + win)
+}
+
+func (s *Sidebar) buildRows() {
+	byPane := ClaudeByPane(s.snap, s.sessions, claude.Ppid)
+	s.rows = BuildRows(s.snap, byPane, s.lastActive, s.home)
+	busy := false
+	for _, r := range s.rows {
+		if r.Dot == ui.DotBusy {
+			busy = true
+		}
+		if prev, ok := s.badges[r.ID]; r.Badge != "" && (!ok || prev != r.Badge) && !r.Active {
+			s.startFlash(r.Badge)
+		}
+	}
+	s.badges = map[string]string{}
+	for _, r := range s.rows {
+		s.badges[r.ID] = r.Badge
+	}
+	switch {
+	case busy && s.spinT == nil:
+		s.spinT = time.NewTicker(spinEvery)
+	case !busy && s.spinT != nil:
+		s.spinT.Stop()
+		s.spinT = nil
+	}
+}
+
+func (s *Sidebar) startFlash(kind string) {
+	if kind == "attention" || s.flash == "" {
+		s.flash = kind
+	}
+	if s.flashT != nil {
+		s.flashT.Stop()
+	}
+	s.flashT = time.AfterFunc(flashFor, func() { signal1(s.flashC) })
+}
+
+func (s *Sidebar) view() ui.View {
+	v := ui.View{
+		Width: s.w, Height: s.h, Rows: s.rows, Session: s.sessName,
+		Stale: s.staleN, Spin: s.spin, Hover: s.hover, HoverPlus: s.hoverPlus,
+		DragFrom: -1, DragTo: -1, Edit: s.edit, Flash: s.flash, Pinned: s.pinned,
+	}
+	if s.edit != nil {
+		if i := s.rowIndex(s.editWin); i >= 0 {
+			s.edit.Row = i
+		} else {
+			s.edit, s.editWin = nil, ""
+			v.Edit = nil
+		}
+	}
+	if s.pressed != nil && s.pressed.hit.Kind == ui.HitRow && s.dragTo >= 0 {
+		v.DragFrom, v.DragTo = s.pressed.hit.Row, s.dragTo
+	}
+	for _, r := range s.rows {
+		if r.Badge == "attention" {
+			v.Attention++
+		}
+	}
+	if v.Expanded() {
+		v.Clock = time.Now().Format("15:04")
+	}
+	return v
+}
+
+func (s *Sidebar) render() {
+	if s.term == nil || s.w <= 0 || s.h <= 0 {
+		return
+	}
+	s.term.Draw(ui.Render(s.view()))
+}
+
+func (s *Sidebar) armCollapse() {
+	if s.collapseT != nil {
+		s.collapseT.Stop()
+	}
+	s.collapseT = time.AfterFunc(collapseAfter, func() { signal1(s.collapseC) })
+}
+
+func (s *Sidebar) rowIndex(win string) int {
+	for i, r := range s.rows {
+		if r.ID == win {
+			return i
+		}
+	}
+	return -1
+}
+
+// selfCmd is a shell command running this binary, for menu items and
+// confirm prompts that call back into the sidebar.
+func (s *Sidebar) selfCmd(args ...string) string {
+	parts := []string{tmux.ShellQuote(s.exe)}
+	for _, a := range args {
+		parts = append(parts, tmux.ShellQuote(a))
+	}
+	return strings.Join(parts, " ")
+}
+
+func itoa(n int) string { return strconv.Itoa(n) }
