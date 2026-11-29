@@ -361,7 +361,9 @@ func TestDragAcrossBlocks(t *testing.T) {
 	if s.pressed == nil || s.pressed.hit != ui.RowHit(0) {
 		t.Fatalf("press on @1's header: %+v", s.pressed)
 	}
-	for y, want := range map[int]int{8: 1, 10: 1, 11: 1, 13: 2} {
+	// In order: the release takes the last motion's row (a map's order is random).
+	for _, c := range []struct{ y, want int }{{8, 1}, {10, 1}, {11, 1}, {13, 2}} {
+		y, want := c.y, c.want
 		s.onInput(ui.Input{Mouse: &ui.Mouse{Button: ui.ButtonLeft, Motion: true, X: 8, Y: y}})
 		if s.dragTo != want {
 			t.Errorf("drag to y=%d: row %d, want %d", y, s.dragTo, want)

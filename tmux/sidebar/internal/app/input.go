@@ -185,7 +185,7 @@ func (s *Sidebar) selectSelf() {
 func (s *Sidebar) enterKbd() {
 	if !s.kbd {
 		s.kbd, s.kbdAt = true, time.Now()
-		s.curWin, s.curPane = "", ""
+		s.curWin, s.curPane, s.curLost = "", "", false
 		if a := s.snap.ActiveWindow(); a != nil {
 			s.curWin = a.ID
 		}
@@ -327,14 +327,53 @@ func (s *Sidebar) busyWindow(win string) bool {
 	return false
 }
 
-// confirm asks on the first real client, then runs `msg <action> <id>`.
-func (s *Sidebar) confirm(prompt, action, id string) {
+// client is the tmux client a prompt, menu or message goes to: the one
+// whose key binding or menu sent the current msg, else one showing the
+// sidebar's window (the focused one first), else the first. "" when none.
+func (s *Sidebar) client() string {
 	clients := s.snap.RealClients()
 	if len(clients) == 0 {
+		return ""
+	}
+	for _, c := range clients {
+		if s.reqClient != "" && c.Name == s.reqClient {
+			return c.Name
+		}
+	}
+	win := ""
+	if me := s.me(); me != nil {
+		win = me.Window
+	} else if a := s.snap.ActiveWindow(); a != nil {
+		win = a.ID
+	}
+	pick := ""
+	for _, c := range clients {
+		if c.Window != win {
+			continue
+		}
+		if pick == "" {
+			pick = c.Name
+		}
+		if strings.Contains(","+c.Flags+",", ",focused,") {
+			return c.Name
+		}
+	}
+	if pick != "" {
+		return pick
+	}
+	return clients[0].Name
+}
+
+// confirm asks on the acting client, then runs `msg <action> <id>`. -b:
+// without it the prompt holds the control client's queue, and every
+// command the sidebar sends, until it is answered.
+func (s *Sidebar) confirm(prompt, action, id string) {
+	c := s.client()
+	if c == "" {
 		return
 	}
 	cmd := "run -b " + tmux.Quote(tmux.EscapeFormat(s.selfCmd("msg", s.sid, action, id)))
-	s.tm.Run("confirm-before -c " + tmux.Quote(clients[0].Name) + " -p " + tmux.Quote(tmux.EscapeFormat(prompt)) + " " + tmux.Quote(cmd))
+	s.tm.Run("confirm-before -b -t " + tmux.Quote(c) + " -p " + tmux.Quote(tmux.EscapeFormat(prompt)) + " " + tmux.Quote(cmd))
 }
 
 // closeWindow kills win, asking first when something other than a shell
@@ -386,8 +425,8 @@ func (s *Sidebar) killPane(id string) {
 }
 
 func (s *Sidebar) menu(h ui.Hit, x, y int) {
-	clients := s.snap.RealClients()
-	if len(clients) == 0 || h.Kind != ui.HitRow || h.Row < 0 || h.Row >= len(s.rows) {
+	client := s.client()
+	if client == "" || h.Kind != ui.HitRow || h.Row < 0 || h.Row >= len(s.rows) {
 		return
 	}
 	r := s.rows[h.Row]
@@ -395,7 +434,7 @@ func (s *Sidebar) menu(h ui.Hit, x, y int) {
 	// by run-shell, so the shell command is escaped twice.
 	esc2 := func(sh string) string { return tmux.EscapeFormat(tmux.EscapeFormat(sh)) }
 	act := func(a, id string) string {
-		return tmux.Quote("run -b " + tmux.Quote(esc2(s.selfCmd("msg", s.sid, a, id))))
+		return tmux.Quote("run -b " + tmux.Quote(esc2(s.selfCmd("msg", s.sid, a, id, client))))
 	}
 	var title string
 	var items []string
@@ -431,7 +470,7 @@ func (s *Sidebar) menu(h ui.Hit, x, y int) {
 		"-s", tmux.Quote("fg=#" + ui.Text + ",bg=#" + ui.Base),
 		"-S", tmux.Quote("fg=#" + ui.Surface2 + ",bg=#" + ui.Base),
 		"-H", tmux.Quote("fg=#" + ui.Mauve + ",bg=#" + ui.Surface0 + ",bold"),
-		"-c", tmux.Quote(clients[0].Name), "-t", s.self,
+		"-c", tmux.Quote(client), "-t", s.self,
 		"-T", tmux.Quote("#[align=centre]" + title),
 		"-x", itoa(x + 1), "-y", itoa(menuBottom(y, len(items)/3, s.h))}
 	for i := 0; i < len(items); i += 3 {
@@ -463,6 +502,10 @@ func menuBottom(y, items, screen int) int {
 func (s *Sidebar) menuAction(action, target string) {
 	switch action {
 	case "focus":
+		if a := s.snap.ActiveWindow(); a != nil && a.Zoomed {
+			s.display("unzoom to use the sidebar")
+			return
+		}
 		s.enterKbd()
 		return
 	case "rename-window":
@@ -471,6 +514,10 @@ func (s *Sidebar) menuAction(action, target string) {
 			if a := s.snap.ActiveWindow(); a != nil {
 				win = a.ID
 			}
+		}
+		if w := s.snap.Window(win); w != nil && w.Zoomed {
+			s.promptRenameWindow(win)
+			return
 		}
 		s.enterKbd()
 		s.startEditWindow(win, true)
@@ -531,19 +578,63 @@ func (s *Sidebar) renamePaneKey(target string) {
 			return
 		}
 	}
-	if len(s.snap.UserPanes(p.Window)) >= 2 {
+	// Selecting the sidebar would unzoom the window: tmux's prompt instead.
+	if w := s.snap.Window(p.Window); len(s.snap.UserPanes(p.Window)) >= 2 && (w == nil || !w.Zoomed) {
 		s.enterKbd()
 		s.startEditPane(target, true)
 		return
 	}
-	clients := s.snap.RealClients()
-	if len(clients) == 0 {
+	c := s.client()
+	if c == "" {
 		return
 	}
-	cur := PaneName(*p, nil, s.home)
-	set := "set -p -t " + target + " @pane_name '%%' ; set -p -t " + target + " @pane_name_locked 1"
-	s.tm.Run("command-prompt -c " + tmux.Quote(clients[0].Name) + " -I " + tmux.Quote(tmux.EscapeFormat(cur)) +
-		" -p '(rename-pane)' " + tmux.Quote(set))
+	s.tm.Run("command-prompt -b -t " + tmux.Quote(c) + " -I " + tmux.Quote(tmux.EscapeFormat(PaneName(*p, nil, s.home))) +
+		" -p '(rename-pane)' " + tmux.Quote(renamePaneTmpl(target)))
+}
+
+// promptRenameWindow renames win with tmux's prompt (the window is zoomed).
+func (s *Sidebar) promptRenameWindow(win string) {
+	w, c := s.snap.Window(win), s.client()
+	if w == nil || c == "" {
+		return
+	}
+	s.tm.Run("command-prompt -b -t " + tmux.Quote(c) + " -I " + tmux.Quote(tmux.EscapeFormat(w.Name)) +
+		" -p '(rename-window)' " + tmux.Quote(renameWindowTmpl(win)))
+}
+
+// display shows a short message on the acting client.
+func (s *Sidebar) display(msg string) {
+	if c := s.client(); c != "" {
+		s.tm.Run("display-message -c " + tmux.Quote(c) + " " + tmux.Quote(tmux.EscapeFormat(msg)))
+	}
+}
+
+// promptID writes a pane id for a command-prompt template: the template
+// replaces "%1" (and the "%1" in "%12") with the reply, so the digits get
+// a leading 0, which tmux's id lookup ignores.
+func promptID(id string) string {
+	if strings.HasPrefix(id, "%") {
+		return "%0" + id[1:]
+	}
+	return id
+}
+
+// renamePaneTmpl is a command-prompt template that names pane and locks
+// the name. The reply ("%%%", escaped for double quotes) goes through a
+// scratch option so an empty reply changes nothing, and so it is never
+// read as a format.
+func renamePaneTmpl(pane string) string {
+	t := promptID(pane)
+	return "set -p -t " + t + ` @pane_name_new "%%%" ; ` +
+		"if -F -t " + t + ` "#{!=:#{@pane_name_new},}" { set -pF -t ` + t + ` @pane_name "#{@pane_name_new}" ; set -p -t ` + t + " @pane_name_locked 1 } ; " +
+		"set -pu -t " + t + " @pane_name_new"
+}
+
+// renameWindowTmpl is renamePaneTmpl for a window name.
+func renameWindowTmpl(win string) string {
+	return "set -w -t " + win + ` @name_new "%%%" ; ` +
+		"if -F -t " + win + ` "#{!=:#{@name_new},}" { rename-window -t ` + win + ` -- "#{@name_new}" ; set -w -t ` + win + " @name_locked 1 ; set -w -t " + win +
+		" automatic-rename off ; set -wu -t " + win + " @name_fallback } ; set -wu -t " + win + " @name_new"
 }
 
 func (s *Sidebar) startEditHit(h ui.Hit, ret bool) {
@@ -566,7 +657,7 @@ func (s *Sidebar) startEditWindow(win string, ret bool) {
 	name := []rune(s.rows[i].Name)
 	s.edit = &ui.Edit{Row: i, Pane: -1, Text: name, Cursor: len(name)}
 	s.editWin, s.editPane, s.editReturn = win, "", ret
-	s.curWin, s.curPane = win, ""
+	s.curWin, s.curPane, s.curLost = win, "", false
 	s.search = nil
 	s.expanded = true
 	s.lastMouse = time.Now()
@@ -590,7 +681,7 @@ func (s *Sidebar) startEditPane(pane string, ret bool) {
 	}
 	s.edit = &ui.Edit{Row: i, Pane: -1, Text: name, Cursor: len(name)}
 	s.editWin, s.editPane, s.editReturn = p.Window, pane, ret
-	s.curWin, s.curPane = p.Window, pane
+	s.curWin, s.curPane, s.curLost = p.Window, pane, false
 	s.search = nil
 	s.expanded = true
 	s.lastMouse = time.Now()
@@ -695,7 +786,7 @@ func (s *Sidebar) editKey(k ui.Key) bool {
 		e.Text = append(e.Text[:i], e.Text[e.Cursor:]...)
 		e.Cursor = i
 	case "":
-		if k.Rune >= 0x20 && len(e.Text) < 64 {
+		if ui.Printable(k.Rune) && len(e.Text) < 64 {
 			e.Text = append(e.Text[:e.Cursor], append([]rune{k.Rune}, e.Text[e.Cursor:]...)...)
 			e.Cursor++
 		}
@@ -794,7 +885,7 @@ func (s *Sidebar) searchKey(k ui.Key) bool {
 			q.Query = nil
 		}
 	case "":
-		if k.Rune >= 0x20 && len(q.Query) < 64 {
+		if ui.Printable(k.Rune) && len(q.Query) < 64 {
 			q.Query = append(q.Query, k.Rune)
 		}
 	default:
@@ -817,7 +908,7 @@ func (s *Sidebar) setCursor(h ui.Hit) {
 	if h.Kind != ui.HitRow || h.Row < 0 || h.Row >= len(s.rows) {
 		return
 	}
-	s.curWin, s.curPane = s.rows[h.Row].ID, ""
+	s.curWin, s.curPane, s.curLost = s.rows[h.Row].ID, "", false
 	if h.IsPane() {
 		s.curPane = s.rows[h.Row].Panes[h.Pane].ID
 	}
@@ -830,9 +921,13 @@ func (s *Sidebar) moveCursor(d int) {
 	if len(nav) == 0 {
 		return
 	}
+	if v.Cursor == nil { // lost: j starts at the top, k at the bottom
+		s.cursorEnd(d < 0)
+		return
+	}
 	at := 0
 	for i, h := range nav {
-		if v.Cursor != nil && h.Row == v.Cursor.Row && h.Pane == v.Cursor.Pane {
+		if h.Row == v.Cursor.Row && h.Pane == v.Cursor.Pane {
 			at = i
 		}
 	}

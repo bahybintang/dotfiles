@@ -272,7 +272,7 @@ const (
 	pieceInfo
 )
 
-// infoLines are the lines under an item: `+ branch` (or the folder),
+// infoLines are the lines under an item: `<BranchMark> branch` (or the folder),
 // what it waits for (or why it failed), and two lines at most of its last
 // prompt or of Claude's reply (`▷ …`); an idle Claude with neither says
 // it is waiting for a prompt.
@@ -281,7 +281,7 @@ func (v View) infoLines(p PaneRow, w int) []piece {
 	var out []piece
 	switch {
 	case p.Branch != "":
-		out = append(out, piece{text: Truncate("+ "+sanitize(p.Branch), tw), fg: Teal})
+		out = append(out, piece{text: Truncate(BranchMark+" "+sanitize(p.Branch), tw), fg: Teal})
 	case p.Folder != "":
 		out = append(out, piece{text: TruncateLeft(sanitize(p.Folder), tw), fg: Overlay1})
 	}

@@ -23,7 +23,7 @@ func snapshotLines() (w, p, c []string) {
 			"@2\t%4\t1\t\t0\t53\t0\t47\t30\t300\t0\tzsh\t/home/u" + noState + "\t.",
 			"@3\t%5\t1\t\t0\t4\t0\t96\t30\t400\t0\ttail\t/var/log" + noState + "\t.",
 		},
-		[]string{"/dev/ttys1\t0\tattached,focused,UTF-8\t.", "client-1\t1\tattached,control-mode\t."}
+		[]string{"/dev/ttys1\t0\tattached,focused,UTF-8\t@1\t.", "client-1\t1\tattached,control-mode\t@1\t."}
 }
 
 func snapshot() Snapshot {

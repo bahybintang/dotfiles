@@ -118,7 +118,9 @@ func Main(args []string) int {
 		if event == "SessionStart" && (in.Source == "clear" || in.Source == "startup") {
 			os.Remove(namer.NamedFile(socket, pane))
 		}
-		runCmds(Plan(event, st, in, nil, time.Now()))
+		if cmds := Plan(event, st, in, nil, time.Now()); len(cmds) > 0 {
+			runCmds(cmds)
+		}
 		ipc.Broadcast(ipc.ServerKey(socket), "refresh")
 		return 0
 	case "Notification":
@@ -172,11 +174,7 @@ func Main(args []string) int {
 	case "Stop":
 		notify.Banner(clients, "Claude · "+st.Session, "✓ "+st.WindowName+" finished")
 	case "Notification":
-		body := "! " + st.WindowName + " needs you"
-		if in.Message != "" {
-			body += ": " + in.Message
-		}
-		notify.Banner(clients, "Claude · "+st.Session, body)
+		notify.Banner(clients, "Claude · "+st.Session, NoticeBody(st, in))
 	}
 	if len(cmds) > 0 {
 		runCmds(cmds)
@@ -222,18 +220,31 @@ func Preview(s string) string {
 	return p
 }
 
+// NoticeBody is the desktop banner for a Notification. The message is
+// redacted like a prompt: it can quote a command or a path with a secret.
+func NoticeBody(st State, in Input) string {
+	body := "! " + st.WindowName + " needs you"
+	if m := Preview(in.Message); m != "" {
+		body += ": " + m
+	}
+	return body
+}
+
 // injected reports a prompt Claude Code wrote itself (reminders, task
-// notifications), which says nothing about the task.
+// notifications), which says nothing about the task. Only a prompt that
+// starts with the tag: a user may paste one into a real prompt.
 func injected(p string) bool {
-	return strings.Contains(p, "<system-reminder>") || strings.Contains(p, "<task-notification>") || strings.Contains(p, "<task-")
+	p = strings.TrimSpace(p)
+	return strings.HasPrefix(p, "<system-reminder>") || strings.HasPrefix(p, "<task-notification>")
 }
 
 // Pane options the hooks own; SessionEnd removes them all.
 var paneState = []string{"@pane_status", "@pane_attention", "@pane_wait_reason", "@pane_prompt", "@pane_prompt_source", "@pane_started_at", "@pane_badge"}
 
 // Plan is the tmux commands an event runs. Pane state: running from a
-// prompt (or any tool use after a wait: no hook fires when a permission is
-// granted), waiting on a Notification, idle on Stop and SessionStart,
+// prompt (or a tool use after a wait or an error: no hook fires when a
+// permission is granted), waiting on a Notification, idle on Stop and on
+// SessionStart other than compact,
 // error on StopFailure, gone on SessionEnd. Badges keep their meaning: set
 // only where nobody looks (the window when no focused client views it, the
 // pane when it is also not the current one), cleared by the next prompt.
@@ -253,8 +264,15 @@ func Plan(event string, st State, in Input, clients []notify.Client, now time.Ti
 	var cmds []string
 	switch event {
 	case "SessionStart":
-		cmds = append(cmds, set("@pane_status", "idle"))
-		cmds = append(cmds, unset("@pane_attention", "@pane_wait_reason", "@pane_prompt", "@pane_prompt_source", "@pane_started_at", "@pane_badge")...)
+		switch in.Source {
+		case "startup", "clear", "": // "": a Claude Code too old to say
+			cmds = append(cmds, set("@pane_status", "idle"))
+			cmds = append(cmds, unset("@pane_attention", "@pane_wait_reason", "@pane_prompt", "@pane_prompt_source", "@pane_started_at", "@pane_badge")...)
+		case "resume": // a new process on an old conversation: its last prompt still says what it is about
+			cmds = append(cmds, set("@pane_status", "idle"))
+			cmds = append(cmds, unset("@pane_attention", "@pane_wait_reason", "@pane_started_at", "@pane_badge")...)
+		}
+		// compact (and anything new) fires mid-turn: the turn's state stands.
 	case "SessionEnd":
 		cmds = append(cmds, unset(paneState...)...)
 		// A model's "claude: <task>" name ends with the session; a name
@@ -276,13 +294,18 @@ func Plan(event string, st State, in Input, clients []notify.Client, now time.Ti
 			}
 		}
 	case "PostToolUse":
+		if st.Status == "idle" {
+			break // late, after Stop: an attention badge Stop kept stays too
+		}
 		if st.Badge == "attention" {
 			cmds = append(cmds, "set -wu -t "+win+" @badge")
 		}
 		if st.PaneBadge == "attention" {
 			cmds = append(cmds, unset("@pane_badge")...)
 		}
-		if st.Status != "running" {
+		// Only out of a wait (no hook fires when a permission is granted) or
+		// an error. A PostToolUse that lands after Stop is late, not a new turn.
+		if st.Status == "waiting" || st.Status == "error" || st.Status == "" {
 			cmds = append(cmds, set("@pane_status", "running"))
 			cmds = append(cmds, unset("@pane_attention", "@pane_wait_reason")...)
 			if st.StartedAt == "" {

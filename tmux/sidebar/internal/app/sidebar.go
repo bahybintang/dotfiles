@@ -107,6 +107,8 @@ type Sidebar struct {
 	kbd             bool
 	kbdAt           time.Time
 	curWin, curPane string
+	curLost         bool   // the cursor's row vanished: no cursor until j/k/gg/G
+	reqClient       string // the client whose key binding or menu sent this msg
 	search          *ui.Search
 	pendingG        bool      // "g" pressed, waiting for the second
 	ownSelect       time.Time // the sidebar's own last select-pane
@@ -150,9 +152,6 @@ func RunUI(args []string) int {
 	}
 	s.exe, _ = os.Executable()
 	s.home, _ = os.UserHomeDir()
-	// The process lives for days and its live heap is tiny: a soft limit
-	// makes the runtime hand freed pages back, keeping RSS under 10 MB.
-	debug.SetMemoryLimit(4 << 20)
 	capLog()
 	return s.run()
 }
@@ -387,6 +386,10 @@ func (s *Sidebar) scheduleMinute() {
 }
 
 func (s *Sidebar) onMinute() {
+	// The process lives for days: hand freed pages back once a minute. Not
+	// a memory limit: a limit under the runtime's own footprint (RSS idles
+	// near 9 MB) turned each mouse motion into about four GCs.
+	debug.FreeOSMemory()
 	if runtime.GOOS == "linux" {
 		s.reloadClaude() // no pid-exit events there
 	}
@@ -502,7 +505,11 @@ func (s *Sidebar) onMessage(m string) bool {
 			if len(f) >= 3 {
 				target = f[2]
 			}
+			if len(f) >= 4 {
+				s.reqClient = f[3]
+			}
 			s.menuAction(f[1], target)
+			s.reqClient = ""
 		}
 	}
 	return true // "refresh" and anything else: reload
@@ -519,6 +526,30 @@ func (s *Sidebar) sync() {
 		}
 	}
 	s.buildRows()
+	s.dropVanished()
+}
+
+// dropVanished ends an edit whose window or pane is gone, as Esc would,
+// and drops a keyboard cursor whose row is gone: x or r must not land on
+// whatever row slid into its place.
+func (s *Sidebar) dropVanished() {
+	if s.edit != nil {
+		if _, _, ok := s.editTarget(); !ok {
+			s.endEdit(false)
+		}
+	}
+	if s.kbd && !s.curLost && (s.curWin != "" && s.rowIndex(s.curWin) < 0 || s.curPane != "" && s.snap.Pane(s.curPane) == nil) {
+		s.curWin, s.curPane, s.curLost = "", "", true
+	}
+}
+
+// editTarget is the edit's row, and pane item (-1 for a window), in rows.
+func (s *Sidebar) editTarget() (i, j int, ok bool) {
+	i, j = s.rowIndex(s.editWin), -1
+	if i >= 0 && s.editPane != "" {
+		j = paneIndex(s.rows[i], s.editPane)
+	}
+	return i, j, i >= 0 && (s.editPane == "" || j >= 0)
 }
 
 func (s *Sidebar) reload() bool {
@@ -941,13 +972,8 @@ func (s *Sidebar) view() ui.View {
 		Now: time.Now(),
 	}
 	if s.edit != nil {
-		i, j := s.rowIndex(s.editWin), -1
-		if i >= 0 && s.editPane != "" {
-			j = paneIndex(s.rows[i], s.editPane)
-		}
-		if i < 0 || (s.editPane != "" && j < 0) {
-			s.edit, s.editWin, s.editPane = nil, "", ""
-		} else {
+		// A vanished target is ended by dropVanished; until then, no editor.
+		if i, j, ok := s.editTarget(); ok {
 			s.edit.Row, s.edit.Pane = i, j
 			v.Edit = s.edit
 		}
@@ -981,7 +1007,7 @@ func paneIndex(r ui.Row, id string) int {
 // a window that is gone to the active one, then to the first stop.
 func (s *Sidebar) resolveCursor(v ui.View) *ui.Cursor {
 	nav := ui.Nav(v)
-	if len(nav) == 0 {
+	if len(nav) == 0 || s.curLost {
 		return nil
 	}
 	i := s.rowIndex(s.curWin)

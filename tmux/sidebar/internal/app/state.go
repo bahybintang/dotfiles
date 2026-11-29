@@ -65,6 +65,7 @@ type Client struct {
 	Name    string
 	Control bool
 	Flags   string
+	Window  string // the window it shows
 }
 
 // Snapshot is the session as tmux reported it.
@@ -85,7 +86,7 @@ const (
 	cleanPath    = "#{?#{==:#{s/[[#:cntrl#:]]//:pane_current_path},#{pane_current_path}},#{pane_current_path},}"
 	windowFormat = "#{window_id}\t#{window_index}\t#{window_active}\t#{window_last_flag}\t#{window_width}\t#{window_height}\t#{window_zoomed_flag}\t#{" + clean + "@badge}\t#{@name_fallback}\t#{@name_locked}\t#{" + clean + "window_name}\t."
 	paneFormat   = "#{window_id}\t#{pane_id}\t#{pane_active}\t#{" + clean + "@tmux_sidebar_role}\t#{pane_floating_flag}\t#{pane_left}\t#{pane_top}\t#{pane_width}\t#{pane_height}\t#{pane_pid}\t#{pane_dead}\t#{" + clean + "pane_current_command}\t" + cleanPath + "\t#{" + clean + "@pane_name}\t#{" + clean + "@pane_badge}\t#{" + clean + "@pane_status}\t#{@pane_attention}\t#{" + clean + "@pane_wait_reason}\t#{" + clean + "@pane_prompt}\t#{" + clean + "@pane_prompt_source}\t#{" + clean + "@pane_started_at}\t."
-	clientFormat = "#{" + clean + "client_name}\t#{client_control_mode}\t#{" + clean + "client_flags}\t."
+	clientFormat = "#{" + clean + "client_name}\t#{client_control_mode}\t#{" + clean + "client_flags}\t#{window_id}\t."
 )
 
 func atoi(s string) int { n, _ := strconv.Atoi(s); return n }
@@ -129,11 +130,11 @@ func ParseSnapshot(windows, panes, clients []string) (Snapshot, error) {
 		})
 	}
 	for _, l := range clients {
-		f, err := fields("client", l, 3)
+		f, err := fields("client", l, 4)
 		if err != nil {
 			return Snapshot{}, err
 		}
-		s.Clients = append(s.Clients, Client{Name: f[0], Control: f[1] == "1", Flags: f[2]})
+		s.Clients = append(s.Clients, Client{Name: f[0], Control: f[1] == "1", Flags: f[2], Window: f[3]})
 	}
 	return s, s.check()
 }

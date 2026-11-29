@@ -53,9 +53,9 @@ func TestRenderExpanded(t *testing.T) {
 		"                                        ",
 		"  1  dotfiles screen unlock             ",
 		"   ├   nvim · sidebar                   ",
-		"   │   + sidebar-v2                     ",
+		"   │   \ue0a0 sidebar-v2                     ",
 		"   ├ ● claude: sidebar search      7m5s ",
-		"   │   + sidebar-v2                     ",
+		"   │   \ue0a0 sidebar-v2                     ",
 		"   │   add a search line to the sidebar ",
 		"   │   that filters windows and panes…  ",
 		"   └ ◐ claude: hook tests            2m ",
@@ -64,7 +64,7 @@ func TestRenderExpanded(t *testing.T) {
 		"                                        ",
 		"▎ 2  testing                            ",
 		"▎    ✓ claude                           ",
-		"▎      + master                         ",
+		"▎      \ue0a0 master                         ",
 		"       ▷ All 42 tests pass; the flaky   ",
 		"         fixture now waits for the soc… ",
 		"                                        ",
@@ -443,5 +443,27 @@ func TestParseNavKeys(t *testing.T) {
 	}
 	if got := strings.Join(names, ","); got != "up,down,up,ctrl-n,ctrl-p,focus-in,focus-out,j,k,/,G" {
 		t.Errorf("got %s", got)
+	}
+}
+
+// The goldens draw the Nerd Font mark whatever TMUX_SIDEBAR_ASCII says.
+func init() { BranchMark = branchMark("") }
+
+// The branch mark is one cell either way, so the fallback keeps every
+// column where the golden has it.
+func TestBranchMark(t *testing.T) {
+	if branchMark("") != "" || branchMark("0") != "" || branchMark("1") != "⎇" {
+		t.Fatalf("branchMark: %q %q", branchMark(""), branchMark("1"))
+	}
+	for _, r := range []rune{0xe000, 0xe0a0, 0xf8ff, 0x2387} {
+		if RuneWidth(r) != 1 {
+			t.Errorf("RuneWidth(%U) = %d", r, RuneWidth(r))
+		}
+	}
+	defer func() { BranchMark = branchMark("") }()
+	BranchMark = branchMark("1")
+	got := plain(Render(sample(ExpandedWidth)))
+	if got[5] != "   │   ⎇ sidebar-v2                     " {
+		t.Errorf("ascii line 5 = %q", got[5])
 	}
 }

@@ -209,10 +209,11 @@ func TogglePin(args []string) int {
 	return 0
 }
 
-// Msg is `tmux-sidebar msg <session-id> <action> [target]`: menu items,
-// confirm prompts and the key bindings (focus, rename-window @w,
-// rename-pane %p). It fails when no sidebar runs in the session, so a
-// binding can fall back to tmux's own prompt.
+// Msg is `tmux-sidebar msg <session-id> <action> [target [client]]`: menu
+// items, confirm prompts and the key bindings (focus, rename-window @w,
+// rename-pane %p). client is the tmux client a prompt or message goes to.
+// It fails when no sidebar runs in the session, so a binding can fall back
+// to tmux's own prompt.
 func Msg(args []string) int {
 	if !needServer() {
 		return 1
@@ -221,8 +222,8 @@ func Msg(args []string) int {
 		return 2
 	}
 	m := "msg " + args[1]
-	if len(args) >= 3 {
-		m += " " + args[2]
+	for _, a := range args[2:min(len(args), 4)] {
+		m += " " + a
 	}
 	if ipc.Send(ipc.Path(serverKey(), args[0]), m) != nil {
 		return 1

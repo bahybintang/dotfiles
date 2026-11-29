@@ -1,10 +1,23 @@
 package ui
 
 import (
+	"os"
 	"strconv"
 	"strings"
 	"unicode"
 )
+
+// BranchMark marks a git branch: the Powerline branch glyph U+E0A0 (one
+// cell in a Nerd Font), or ⎇ with TMUX_SIDEBAR_ASCII=1 for other fonts.
+// Not the devicon U+E725: it renders broken at one cell.
+var BranchMark = branchMark(os.Getenv("TMUX_SIDEBAR_ASCII"))
+
+func branchMark(ascii string) string {
+	if ascii == "1" {
+		return "\u2387"
+	}
+	return "\ue0a0"
+}
 
 // RuneWidth is the terminal cell width of r (0, 1 or 2). Nerd Font glyphs
 // live in the private use area and count as one cell.
@@ -112,10 +125,16 @@ func WrapName(s string, w1, w2 int) (first, rest string) {
 	return first, Truncate(rest, w2)
 }
 
+// Printable reports a rune that is not a C0, DEL or C1 control: the only
+// runes drawn, and the only ones typed into an edit or a search.
+func Printable(r rune) bool {
+	return r >= 0x20 && r != 0x7f && (r < 0x80 || r >= 0xa0)
+}
+
 // sanitize drops control characters so a window name cannot inject escapes.
 func sanitize(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+		if !Printable(r) {
 			return -1
 		}
 		return r

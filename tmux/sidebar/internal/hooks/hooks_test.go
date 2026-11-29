@@ -100,8 +100,23 @@ func TestPlanPaneState(t *testing.T) {
 		{"tool use while running writes nothing", "PostToolUse", State{Pane: "%5", Window: "@2", Status: "running", StartedAt: "1"}, Input{}, nil, nil, []string{"set"}},
 		{"failure", "StopFailure", st, Input{ErrorType: "rate_limit"}, away,
 			[]string{"set -p -t %5 @pane_status 'error'", "set -p -t %5 @pane_wait_reason 'rate_limit'", "set -pu -t %5 @pane_started_at"}, nil},
-		{"session start resets", "SessionStart", State{Pane: "%5"}, Input{Source: "resume"}, nil,
+		{"session start resets", "SessionStart", State{Pane: "%5"}, Input{Source: "startup"}, nil,
 			[]string{"set -p -t %5 @pane_status 'idle'", "set -pu -t %5 @pane_prompt", "set -pu -t %5 @pane_started_at", "set -pu -t %5 @pane_badge"}, nil},
+		{"clear resets", "SessionStart", State{Pane: "%5"}, Input{Source: "clear"}, nil,
+			[]string{"set -p -t %5 @pane_status 'idle'", "set -pu -t %5 @pane_prompt", "set -pu -t %5 @pane_prompt_source"}, nil},
+		{"resume goes idle and keeps the prompt", "SessionStart", State{Pane: "%5"}, Input{Source: "resume"}, nil,
+			[]string{"set -p -t %5 @pane_status 'idle'", "set -pu -t %5 @pane_started_at", "set -pu -t %5 @pane_badge"}, []string{"@pane_prompt"}},
+		{"compact changes nothing", "SessionStart", State{Pane: "%5", Status: "running"}, Input{Source: "compact"}, nil, nil, []string{"set"}},
+		{"late tool use after stop changes nothing", "PostToolUse", State{Pane: "%5", Window: "@2", Status: "idle", Badge: "attention", PaneBadge: "attention"}, Input{}, nil, nil, []string{"set"}},
+		{"tool use after an error runs again", "PostToolUse", State{Pane: "%5", Window: "@2", Status: "error"}, Input{}, nil,
+			[]string{"set -p -t %5 @pane_status 'running'", "set -pu -t %5 @pane_wait_reason"}, nil},
+		{"tool use with no state yet runs", "PostToolUse", State{Pane: "%5", Window: "@2"}, Input{}, nil,
+			[]string{"set -p -t %5 @pane_status 'running'"}, nil},
+		{"tag inside a real prompt is kept", "UserPromptSubmit", st, Input{Prompt: "why does <system-reminder> show up"}, nil,
+			[]string{"set -p -t %5 @pane_prompt 'why does <system-reminder> show up'"}, nil},
+		{"indented reminder is injected", "UserPromptSubmit", st, Input{Prompt: "\n  <system-reminder>x</system-reminder>"}, nil, nil, []string{"@pane_prompt '"}},
+		{"other task- tags are user text", "UserPromptSubmit", st, Input{Prompt: "<task-list> tidy"}, nil,
+			[]string{"set -p -t %5 @pane_prompt '<task-list> tidy'"}, nil},
 		{"session end tears down", "SessionEnd", State{Pane: "%5"}, Input{}, nil,
 			[]string{"set -pu -t %5 @pane_status", "set -pu -t %5 @pane_prompt_source", "if -F -t %5 '#{@pane_name_locked}' '' 'set -pu -t %5 @pane_name'"}, []string{"@pane_name_locked\n"}},
 	}
@@ -138,5 +153,19 @@ func TestStateAndInputParsing(t *testing.T) {
 	}
 	if p := Preview(strings.Repeat("a ", 300)); len([]rune(p)) != maxPreview+1 || !strings.HasSuffix(p, "…") {
 		t.Errorf("preview %d", len([]rune(p)))
+	}
+}
+
+func TestNoticeBodyRedacts(t *testing.T) {
+	st := State{WindowName: "api"}
+	got := NoticeBody(st, Input{Message: "Claude needs permission to run\ncurl -H 'Authorization: token ghp_abcdefghijklmnopqrstuvwxyz0123456789'"})
+	if strings.Contains(got, "ghp_abcdefghijklmnopqrstuvwxyz0123456789") || strings.Contains(got, "\n") {
+		t.Errorf("banner %q", got)
+	}
+	if !strings.HasPrefix(got, "! api needs you: Claude needs permission to run curl") {
+		t.Errorf("banner %q", got)
+	}
+	if got := NoticeBody(st, Input{}); got != "! api needs you" {
+		t.Errorf("empty message: %q", got)
 	}
 }
