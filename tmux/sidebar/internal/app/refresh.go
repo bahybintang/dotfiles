@@ -255,9 +255,12 @@ func (s *Sidebar) renameNow(win, pane string) {
 }
 
 // unlockWindow and unlockPane clear a lock and the input hash behind the
-// name (see rowLocks).
+// name (see rowLocks). An unlocked window's name becomes its applied
+// name: otherwise the sync the unset triggers sees a hand-made name and
+// locks it again before the namer runs ("unlocked", then "locked, kept").
 func unlockWindow(win string) []string {
-	return []string{"set -wu -t " + win + " @name_locked", "set -wu -t " + win + " @name_input"}
+	return []string{"set -wu -t " + win + " @name_locked", "set -wu -t " + win + " @name_input",
+		"set -wF -t " + win + ` @name_applied "#{window_name}"`}
 }
 
 func unlockPane(pane string) []string {
@@ -321,16 +324,25 @@ func (s *Sidebar) unlockAll() {
 	s.refreshAll()
 }
 
-// lockHandRenamed locks a window whose name was set by hand outside the
-// sidebar (plain rename-window): it differs from @name_applied, the name
-// the namer last gave it. Refreshes then keep it like an inline rename.
+// lockHandRenamed locks a window named by hand outside the sidebar
+// (rename-window, new-window -n): tmux turned its automatic-rename off and
+// its name is not the one the namer applied (@name_applied, set in the
+// same command as the namer's rename, so a namer rename never shows up
+// here). A window tmux still names itself ("zsh") is not hand-named. A
+// window the namer named before @name_applied existed adopts its name.
 func (s *Sidebar) lockHandRenamed() {
 	var cmds []string
 	for i, w := range s.snap.Windows {
-		if !w.Locked && w.Applied != "" && w.Name != w.Applied && !w.Naming {
-			cmds = append(cmds, "set -w -t "+w.ID+" @name_locked 1")
-			s.snap.Windows[i].Locked = true
+		if w.Locked || w.Naming || w.AutoRename || w.Name == w.Applied {
+			continue
 		}
+		if w.Applied == "" && w.NameAt > 0 {
+			cmds = append(cmds, "set -w -t "+w.ID+" @name_applied "+tmux.Quote(w.Name))
+			s.snap.Windows[i].Applied = w.Name
+			continue
+		}
+		cmds = append(cmds, "set -w -t "+w.ID+" @name_locked 1")
+		s.snap.Windows[i].Locked = true
 	}
 	if len(cmds) > 0 {
 		if _, err := s.tm.Run(cmds...); err != nil {

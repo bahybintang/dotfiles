@@ -63,6 +63,17 @@ func AddPrompt(body, p string) string {
 	return strings.Join(keep, promptSep)
 }
 
+// Prompts is a prompt file's body as its prompts, oldest first.
+func Prompts(body string) []string {
+	var out []string
+	for _, q := range strings.Split(body, promptSep) {
+		if q = strings.TrimSpace(q); q != "" {
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
 // PromptText is the naming input's prompt from a prompt file's body: the
 // recent prompts, newest first (a long text is cut at its end, so the
 // newest always counts). A body from before the ring is one prompt.

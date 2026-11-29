@@ -50,7 +50,10 @@ type Pane struct {
 	Desc, Keywords string
 	Commands       []string // command log, oldest first (already redacted)
 	Transcript     []string // Claude transcript text, oldest first (redacted)
-	Scrollback     []string // captured lines, oldest first (raw: redacted when drawn)
+	// Prompts is a Claude pane's recent prompts and current preview
+	// (PromptLines), searched like the transcript but without one.
+	Prompts    []string
+	Scrollback []string // captured lines, oldest first (raw: redacted when drawn)
 }
 
 // Hit is a pane's best match.
@@ -95,6 +98,11 @@ func Score(names []string, p Pane, terms []fuzzy.Term) (Hit, bool) {
 	}
 	add(p.Commands, WeightCommand, GlyphCommand)
 	add(p.Transcript, WeightTranscript, GlyphTranscript)
+	for i, l := range p.Prompts {
+		if s, pos, m := fuzzy.Line(l, terms); m && !dupOf(l, p.Transcript) {
+			h.Alts = append(h.Alts, Alt{s*WeightTranscript + i, GlyphTranscript, l, pos})
+		}
+	}
 	add(p.Scrollback, WeightScrollback, GlyphScrollback)
 	sortAlts(h.Alts)
 	if len(h.Alts) > 0 {
@@ -150,6 +158,43 @@ func CleanCached(source, text string) string {
 	v := Clean(text)
 	cleanCache.m[k] = v
 	return v
+}
+
+// PromptLines is a Claude pane's prompt search source: the hooks' ring
+// of recent prompts (oldest first), one line per prompt line, then the
+// @pane_prompt preview (the latest prompt or reply) unless it repeats a
+// ring prompt. Each line is redacted and its whitespace collapsed.
+func PromptLines(ring []string, preview string) []string {
+	var out, whole []string
+	for _, p := range ring {
+		var lines []string
+		for _, l := range strings.Split(p, "\n") {
+			if l = norm(namer.Redact(l)); l != "" {
+				lines = append(lines, l)
+			}
+		}
+		out = append(out, lines...)
+		whole = append(whole, strings.Join(lines, " "))
+	}
+	if pv := norm(namer.Redact(preview)); pv != "" && !dupOf(pv, whole) {
+		out = append(out, pv)
+	}
+	return out
+}
+
+func norm(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// dupOf reports whether line is already among others (whitespace
+// collapsed). A preview cut with "…" repeats any line it starts.
+func dupOf(line string, others []string) bool {
+	l := norm(line)
+	stem, cut := strings.CutSuffix(l, "…")
+	for _, o := range others {
+		if o = norm(o); o == l || cut && strings.HasPrefix(o, stem) {
+			return true
+		}
+	}
+	return false
 }
 
 // Transcript is a Claude transcript's searchable text, read in deltas.

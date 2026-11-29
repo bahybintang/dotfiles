@@ -221,3 +221,169 @@ func settingsRows() []string {
 	}
 	return out
 }
+
+// Who named a window, by tmux state: plain rename-window and new-window
+// -n (automatic-rename off, not the namer's name) lock on the next sync;
+// a window tmux names itself, or the namer's own rename, does not; a
+// window the namer named before @name_applied existed adopts its name.
+func TestHandRenameRule(t *testing.T) {
+	s := testSidebar(ui.ExpandedWidth)
+	defer stop(s)
+	s.snap.Windows = []Window{
+		{ID: "@1", Name: "my manual name", Applied: "dotfiles work"}, // rename-window outside
+		{ID: "@2", Name: "scratch"},                                  // new-window -n scratch
+		{ID: "@3", Name: "zsh", AutoRename: true},                    // tmux's own name
+		{ID: "@4", Name: "api refactor", Applied: "api refactor"},    // the namer's rename
+		{ID: "@5", Name: "old model name", NameAt: 100},              // named before @name_applied
+		{ID: "@6", Name: "mid naming", Naming: true},
+	}
+	cmds(s).reset()
+	s.lockHandRenamed()
+	got := strings.Join(cmds(s).cmds, "\n")
+	want := "set -w -t @1 @name_locked 1\nset -w -t @2 @name_locked 1\nset -w -t @5 @name_applied 'old model name'"
+	if got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+	for i, locked := range []bool{true, true, false, false, false, false} {
+		if s.snap.Windows[i].Locked != locked {
+			t.Errorf("%s locked=%v", s.snap.Windows[i].ID, s.snap.Windows[i].Locked)
+		}
+	}
+	// Only once: the next sync changes nothing.
+	cmds(s).reset()
+	s.lockHandRenamed()
+	if len(cmds(s).cmds) != 0 {
+		t.Errorf("second sync ran %v", cmds(s).cmds)
+	}
+}
+
+// applyUnlock plays the option commands an unlock ran onto the snapshot,
+// as tmux would, and returns the index of the first namer run.
+func applyUnlock(s *Sidebar, cmds []string) (firstRun, lastSet int) {
+	firstRun, lastSet = -1, -1
+	for i, c := range cmds {
+		f := strings.Fields(c)
+		switch {
+		case strings.HasPrefix(c, "run -b") && firstRun < 0:
+			firstRun = i
+		case len(f) >= 5 && f[0] == "set":
+			lastSet = i
+			switch {
+			case f[1] == "-wu" && f[4] == "@name_locked":
+				s.snap.Window(f[3]).Locked = false
+			case f[1] == "-wF" && f[4] == "@name_applied":
+				w := s.snap.Window(f[3])
+				w.Applied = w.Name
+			case f[1] == "-pu" && f[4] == "@pane_name_locked":
+				s.snap.Pane(f[3]).NameLocked = false
+			}
+		}
+	}
+	return firstRun, lastSet
+}
+
+// U, the menu's "Unlock & auto-name" and unlock all leave a hand-named
+// window unlocked: the sync their unset triggers must not lock it again
+// before the namer (started after the unset) renames it. This was the
+// 3-pane header case: "unlocked @0", then "@0 locked, kept".
+func TestUnlockSurvivesSync(t *testing.T) {
+	setup := func() *Sidebar {
+		s := testSidebar(ui.ExpandedWidth)
+		s.snap.Panes = append(s.snap.Panes, Pane{Window: "@2", ID: "%5", Cmd: "zsh"}) // @2: 3 panes
+		// Inline-renamed windows: tmux turned automatic-rename off; @2's
+		// @name_applied is the namer's earlier name, @3 never had one.
+		s.snap.Windows[1].Name, s.snap.Windows[1].Applied, s.snap.Windows[1].Locked = "my manual name", "payments pod debug", true
+		s.snap.Windows[2].Name, s.snap.Windows[2].Locked = "hand", true
+		s.snap.Panes[4].NameLocked = true // %4, @3's only pane
+		s.snap.Panes[2].NameLocked = true // %2 in @2
+		return s
+	}
+	for _, c := range []struct {
+		what string
+		do   func(s *Sidebar)
+		win  string
+	}{
+		{"U on a 3-pane window header", func(s *Sidebar) { rPress(s, "@2", "", 'U') }, "@2"},
+		{"U on a one-pane window", func(s *Sidebar) { rPress(s, "@3", "", 'U') }, "@3"},
+		{"menu Unlock & auto-name", func(s *Sidebar) { cmds(s).reset(); s.menuAction("unlock", "@2") }, "@2"},
+		{"unlock all", func(s *Sidebar) { cmds(s).reset(); s.unlockAll() }, ""},
+		{"U on a pane row", func(s *Sidebar) { rPress(s, "@2", "%2", 'U') }, ""},
+	} {
+		s := setup()
+		c.do(s)
+		run, set := applyUnlock(s, cmds(s).cmds)
+		if run < 0 || run < set {
+			t.Errorf("%s: namer at %d, last set at %d:\n%s", c.what, run, set, strings.Join(cmds(s).cmds, "\n"))
+		}
+		s.lockHandRenamed()
+		if c.win != "" && s.snap.Window(c.win).Locked {
+			t.Errorf("%s: %s locked again", c.what, c.win)
+		}
+		if c.what == "unlock all" && (s.snap.Window("@2").Locked || s.snap.Window("@3").Locked || s.snap.Pane("%2").NameLocked) {
+			t.Errorf("unlock all: still locked")
+		}
+		if c.what == "U on a pane row" && (s.snap.Pane("%2").NameLocked || !s.snap.Window("@2").Locked) {
+			t.Errorf("pane row: pane %v window %v", s.snap.Pane("%2").NameLocked, s.snap.Window("@2").Locked)
+		}
+		stop(s)
+	}
+}
+
+// prefix+e puts the cursor on what the user is looking at: the active
+// window's row, or its active pane's row in a multi-pane window; back
+// where it was only when focus returns within refocusGrace, or while the
+// sidebar still has focus.
+func TestFocusCursor(t *testing.T) {
+	s := testSidebar(ui.ExpandedWidth)
+	defer stop(s)
+	activate := func(win string) {
+		for i := range s.snap.Windows {
+			s.snap.Windows[i].Active = s.snap.Windows[i].ID == win
+		}
+	}
+	cur := func() string { return s.curWin + "/" + s.curPane }
+	activate("@2") // %2 active in @2
+	s.menuAction("focus", "")
+	if !s.kbd || cur() != "@2/%2" {
+		t.Fatalf("multi-pane window: kbd %v cursor %s", s.kbd, cur())
+	}
+	// The sidebar has focus there: prefix+e again keeps the cursor.
+	s.curWin, s.curPane = "@3", ""
+	s.snap.Pane("%9").Active = true
+	s.menuAction("focus", "")
+	if cur() != "@3/" {
+		t.Errorf("again while focused: %s", cur())
+	}
+	s.snap.Pane("%9").Active = false
+	// Still in keyboard mode but the user moved on (another window).
+	activate("@1")
+	s.menuAction("focus", "")
+	if cur() != "@1/" {
+		t.Errorf("single-pane window: %s", cur())
+	}
+	// Left and back within the grace: where it was.
+	s.curWin, s.curPane = "@2", "%3"
+	s.exitKbd(false)
+	s.menuAction("focus", "")
+	if cur() != "@2/%3" {
+		t.Errorf("quick refocus: %s", cur())
+	}
+	// Later: the active window again; the sidebar's own focus makes the
+	// window's last active pane the target.
+	s.exitKbd(false)
+	s.kbdLeft = time.Now().Add(-3 * time.Second)
+	activate("@2")
+	s.snap.Pane("%2").Active = false
+	s.lastActive["@2"] = "%3"
+	s.menuAction("focus", "")
+	if cur() != "@2/%3" {
+		t.Errorf("late refocus: %s", cur())
+	}
+	s.exitKbd(false)
+	s.kbdLeft = time.Now().Add(-3 * time.Second)
+	activate("@3")
+	s.menuAction("focus", "")
+	if cur() != "@3/" {
+		t.Errorf("late refocus @3: %s", cur())
+	}
+}

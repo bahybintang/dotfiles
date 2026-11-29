@@ -38,7 +38,12 @@ Status legend: **[done]** shipped on `master`, **[done]** being built on branch
   overlay at the expanded width. **[done]**
 - **Drag to resize** like a tmux pane: dragging the border reflows live and
   persists the width; dragging a rail wider than ~24 expands it, dragging an
-  expanded sidebar narrower than ~24 collapses it, with hysteresis. **[done]**
+  expanded sidebar narrower than ~24 collapses it, with hysteresis. The
+  rail's last column (next to the border) opens no hover overlay, which
+  would cover the border; a left drag started within one column of an
+  open overlay's right edge resizes the same way (released past ~26 it
+  pins the sidebar at that width; narrower, or no movement, keeps the
+  rail). **[done]**
 - Status bar off while the sidebar runs; it comes back if the sidebar is
   missing or crashes. **[done]**
 
@@ -96,15 +101,26 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
 
 ## 4. Keyboard
 
-- `prefix+e` focuses the sidebar. `prefix+W` collapse/expand. `prefix+w`
+- `prefix+e` focuses the sidebar with the cursor on the active window's
+  row (its active pane's row in a multi-pane window), so `r` / `R` / `U`
+  right after act on what the user is looking at; the cursor stays put
+  when the sidebar already has focus, and goes back where it was when
+  focus returns within 2 s of leaving. `prefix+W` collapse/expand. `prefix+w`
   stays tmux's tree chooser. `prefix+,` / `prefix+.` inline rename of the
   current window / pane (tmux prompt fallback when the sidebar is missing,
   zoomed window, or a single pane). Manual names are locked. **[done]**
 - A name is manual (locked: `@name_locked` / `@pane_name_locked`) when set
   by inline rename (`r`, double-click, `prefix+,` / `prefix+.`) or by a
-  plain `rename-window` outside the sidebar (the window name differs from
-  `@name_applied`, the name the namer last applied; locked on the next
-  sync). No automatic or manual refresh touches a locked name: zsh trigger,
+  plain `rename-window` or `new-window -n` outside the sidebar (tmux's
+  `automatic-rename` is off and the window name differs from
+  `@name_applied`, the name the namer last applied, unset counting as
+  different; locked on the next sync). A window tmux still names itself
+  (`zsh`, automatic-rename on) is not locked; the namer sets
+  `@name_applied` in the same command as its `rename-window`, so its own
+  names never lock; a window it named before `@name_applied` existed
+  (`@name_at` set) adopts its current name instead. Unlocking a window
+  sets `@name_applied` to its current name in the same command, or the
+  sync that follows would lock it again before the namer runs. No automatic or manual refresh touches a locked name: zsh trigger,
   hook, periodic refresh, `R` and "Refresh all" make no call and no rename.
   `R` on a locked row logs `· <id> locked, kept` and the footer hints lead
   with `U unlock` (yellow) for 3 s. Locked names show a dim pin (Nerd Font
@@ -213,7 +229,12 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
   `last-prompt`; ≤ 200 lines / 32 KB per pane in memory; parse fails
   closed; only a regular file under `~/.claude/projects` (symlinks resolved,
   opened non-blocking and no-follow), records over 64 KB skipped, the
-  first read done off the event loop); scrollback 0.4 (captured only while
+  first read done off the event loop); a Claude pane's stored prompts 0.5
+  too, with or without a readable transcript: the hooks' ring of the last
+  3 prompts plus the current `@pane_prompt` (a prompt or a `▷` reply
+  preview), redacted, one search line per prompt line, a preview that
+  repeats a ring prompt dropped, and a line the transcript already holds
+  (a preview cut with `…` that starts one) not listed twice; scrollback 0.4 (captured only while
   search is open, depth 100/300/1000 default 300, clamped to 1000, ≤ 64 KB
   per pane and 1 MB total, freed on close). All panes are captured when
   search opens and on `Ctrl-r`; every 2 s after that only panes whose
@@ -223,7 +244,7 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
   word must match within one line (substring or word starts, capped span).
 - UI: tree kept, windows/panes ordered by score, matched characters
   highlighted, one dim snippet line per pane marked by source (`#` desc,
-  `$` command, `›` transcript, `≡` scrollback); `Tab` cycles a pane's hits,
+  `$` command, `›` transcript or stored prompt, `≡` scrollback); `Tab` cycles a pane's hits,
   `Ctrl-r` refreshes.
 - Enter (or a click) on a result whose shown hit (the best, or the one
   `Tab` picked) is a scrollback hit goes there as usual, then lands on the

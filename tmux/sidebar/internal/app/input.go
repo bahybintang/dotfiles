@@ -32,6 +32,11 @@ func (s *Sidebar) onInput(in ui.Input) bool {
 	s.lastMouse = time.Now()
 	s.mouseX, s.mouseY = m.X, m.Y
 	s.menuOpen = false
+	if !s.expanded && !s.pinned && m.Motion && s.pressed == nil && m.X >= s.w-1 {
+		// The rail's last column, next to the border: an overlay opened
+		// here would cover the border a drag to widen the rail starts on.
+		return false
+	}
 	dirty := false
 	if !s.expanded {
 		s.expanded = true
@@ -39,6 +44,9 @@ func (s *Sidebar) onInput(in ui.Input) bool {
 	}
 	if !s.pinned && !s.kbd {
 		s.armCollapse()
+	}
+	if done, sync := s.edgeDragInput(m); done {
+		return sync
 	}
 	// Hit-test in the geometry on screen: the pane's current width. Rows
 	// move when the rail expands, and the resize lands after this event.
@@ -157,6 +165,49 @@ func (s *Sidebar) onInput(in ui.Input) bool {
 	}
 }
 
+// edgeDrag is a left drag started on the hover overlay's right edge,
+// where it covers the rail's border: a resize of the sidebar, like
+// dragging that border (DragWidth's thresholds).
+type edgeDrag struct {
+	x     int
+	moved bool
+}
+
+// edgeDragInput runs the overlay-edge drag: a left press within one
+// column of the unpinned overlay's right edge starts it, motion tracks it,
+// and the release at a width past expandAbove pins the sidebar at that
+// width; a narrower one, or no movement, leaves the rail as it was.
+// done reports that the event was the drag's.
+func (s *Sidebar) edgeDragInput(m ui.Mouse) (done, sync bool) {
+	e := s.edge
+	switch {
+	case e == nil:
+		if !m.Press || m.Motion || m.Wheel != 0 || m.Button != ui.ButtonLeft || s.pinned || s.w <= ui.CollapsedWidth || m.X < s.w-2 {
+			return false, false
+		}
+		s.edge = &edgeDrag{x: m.X}
+		s.pressed, s.dragTo = nil, -1
+		return true, false
+	case m.Motion:
+		e.moved = e.moved || m.X != e.x
+		return true, false
+	case m.Press:
+		return true, false
+	}
+	s.edge = nil
+	if !e.moved && m.X == e.x {
+		return true, false
+	}
+	pinned, live := DragWidth(false, m.X+1)
+	if !pinned {
+		return true, false
+	}
+	s.pinned, s.expanded, s.expW = true, true, live
+	s.tm.Run("set -gu @tmux_sidebar_collapsed")
+	s.onDragSettled()
+	return true, true
+}
+
 // hitAt hit-tests in the frame on screen when there is one at this width
 // (the geometry render recorded), else in a fresh layout.
 func (s *Sidebar) hitAt(x, y int) ui.Hit {
@@ -246,10 +297,58 @@ func (s *Sidebar) enterKbd() {
 	}
 }
 
+// refocusGrace: prefix+e this soon after leaving keyboard mode puts the
+// cursor back where it was; later it goes to what the user is looking at.
+const refocusGrace = 2 * time.Second
+
+// focusCursor is prefix+e: keyboard mode with the cursor on the active
+// window's row, or its active pane's row in a multi-pane window, so r, R
+// and U act on what the user is looking at. Pressed again while the
+// sidebar has focus, or within refocusGrace of leaving, the cursor stays.
+func (s *Sidebar) focusCursor() {
+	me := s.me()
+	stay := s.kbd && me != nil && me.Active
+	back := !s.kbd && time.Since(s.kbdLeft) < refocusGrace && s.leftWin != "" && s.rowIndex(s.leftWin) >= 0 &&
+		(s.leftPane == "" || s.snap.Pane(s.leftPane) != nil)
+	s.enterKbd()
+	switch {
+	case stay:
+	case back:
+		s.curWin, s.curPane, s.curLost = s.leftWin, s.leftPane, false
+	default:
+		s.curWin, s.curPane, s.curLost = "", "", false
+		if a := s.snap.ActiveWindow(); a != nil {
+			s.curWin = a.ID
+			if users := s.snap.UserPanes(a.ID); len(users) > 1 {
+				s.curPane = s.activeUserPane(a.ID, users)
+			}
+		}
+	}
+}
+
+// activeUserPane is the window's active user pane: tmux's active pane, or
+// the one last active when the sidebar itself has focus there.
+func (s *Sidebar) activeUserPane(win string, users []Pane) string {
+	for _, p := range users {
+		if p.Active {
+			return p.ID
+		}
+	}
+	for _, p := range users {
+		if p.ID == s.lastActive[win] {
+			return p.ID
+		}
+	}
+	return ""
+}
+
 // exitKbd ends keyboard mode; restore hands focus back to the pane that
 // had it. The overlay collapses unless pinned.
 func (s *Sidebar) exitKbd(restore bool) {
 	s.closeSearch()
+	if s.kbd {
+		s.kbdLeft, s.leftWin, s.leftPane = time.Now(), s.curWin, s.curPane
+	}
 	s.kbd, s.pendingG, s.editReturn, s.setOpen, s.logOpen = false, false, false, false, false
 	s.edit, s.editWin, s.editPane = nil, "", ""
 	if restore {
@@ -569,7 +668,7 @@ func (s *Sidebar) menuAction(action, target string) {
 			s.display("unzoom to use the sidebar")
 			return
 		}
-		s.enterKbd()
+		s.focusCursor()
 		return
 	case "rename-window":
 		win := target

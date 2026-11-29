@@ -42,6 +42,9 @@ type Window struct {
 	// Applied: @name_applied, the name the namer last gave it. A name
 	// that differs was set by hand (rename-window outside the sidebar).
 	Applied string
+	// AutoRename: tmux's automatic-rename, which rename-window and
+	// new-window -n turn off. Only a window with it off can be hand-named.
+	AutoRename bool
 }
 
 // Pane is one tmux pane of the session.
@@ -102,7 +105,7 @@ type Snapshot struct {
 const (
 	clean        = "s/[[#:cntrl#:]]/ /:"
 	cleanPath    = "#{?#{==:#{s/[[#:cntrl#:]]//:pane_current_path},#{pane_current_path}},#{pane_current_path},}"
-	windowFormat = "#{window_id}\t#{window_index}\t#{window_active}\t#{window_last_flag}\t#{window_width}\t#{window_height}\t#{window_zoomed_flag}\t#{" + clean + "@badge}\t#{@name_fallback}\t#{@name_locked}\t#{" + clean + "window_name}\t#{@name_at}\t#{@naming}\t#{@name_checked}\t#{" + clean + "@name_applied}\t."
+	windowFormat = "#{window_id}\t#{window_index}\t#{window_active}\t#{window_last_flag}\t#{window_width}\t#{window_height}\t#{window_zoomed_flag}\t#{" + clean + "@badge}\t#{@name_fallback}\t#{@name_locked}\t#{" + clean + "window_name}\t#{@name_at}\t#{@naming}\t#{@name_checked}\t#{" + clean + "@name_applied}\t#{automatic-rename}\t."
 	paneFormat   = "#{window_id}\t#{pane_id}\t#{pane_active}\t#{" + clean + "@tmux_sidebar_role}\t#{pane_floating_flag}\t#{pane_left}\t#{pane_top}\t#{pane_width}\t#{pane_height}\t#{pane_pid}\t#{pane_dead}\t#{" + clean + "pane_current_command}\t" + cleanPath + "\t#{" + clean + "@pane_name}\t#{" + clean + "@pane_badge}\t#{" + clean + "@pane_status}\t#{@pane_attention}\t#{" + clean + "@pane_wait_reason}\t#{" + clean + "@pane_prompt}\t#{" + clean + "@pane_prompt_source}\t#{" + clean + "@pane_started_at}\t#{@pane_name_fallback}\t#{@pane_name_at}\t#{@pane_name_locked}\t#{@naming}\t#{@pane_name_checked}\t."
 	clientFormat = "#{" + clean + "client_name}\t#{client_control_mode}\t#{" + clean + "client_flags}\t#{window_id}\t."
 )
@@ -146,7 +149,7 @@ func fields(kind, l string, n int) ([]string, error) {
 func ParseSnapshot(windows, panes, clients []string) (Snapshot, error) {
 	var s Snapshot
 	for _, l := range windows {
-		f, err := fields("window", l, 15)
+		f, err := fields("window", l, 16)
 		if err != nil {
 			return Snapshot{}, err
 		}
@@ -155,7 +158,7 @@ func ParseSnapshot(windows, panes, clients []string) (Snapshot, error) {
 			Width: atoi(f[4]), Height: atoi(f[5]), Zoomed: f[6] == "1",
 			Badge: f[7], Fallback: f[8] == "1", Locked: f[9] == "1", Name: f[10], NameAt: int64(atoi(f[11])),
 			Naming: f[12] != "", NamingAt: int64(atoi(f[12])), CheckedAt: int64(atoi(f[13])),
-			Applied: f[14],
+			Applied: f[14], AutoRename: f[15] != "0" && f[15] != "off",
 		})
 	}
 	for _, l := range panes {

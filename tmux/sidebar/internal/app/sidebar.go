@@ -162,14 +162,19 @@ type Sidebar struct {
 	kbd             bool
 	kbdAt           time.Time
 	curWin, curPane string
-	curLost         bool   // the cursor's row vanished: no cursor until j/k/gg/G
-	curTop          bool   // a search had no result: the first to appear takes the cursor
-	reqClient       string // the client whose key binding or menu sent this msg
-	search          *ui.Search
-	pendingG        bool      // "g" pressed, waiting for the second
-	ownSelect       time.Time // the sidebar's own last select-pane
-	focusInAt       time.Time
-	followed        bool // moved windows since the last reconcile
+	curLost         bool // the cursor's row vanished: no cursor until j/k/gg/G
+	// kbdLeft, leftWin, leftPane: when keyboard mode last ended and where
+	// its cursor was (prefix+e soon after puts it back).
+	kbdLeft           time.Time
+	edge              *edgeDrag // a resize drag from the overlay's edge
+	leftWin, leftPane string
+	curTop            bool   // a search had no result: the first to appear takes the cursor
+	reqClient         string // the client whose key binding or menu sent this msg
+	search            *ui.Search
+	pendingG          bool      // "g" pressed, waiting for the second
+	ownSelect         time.Time // the sidebar's own last select-pane
+	focusInAt         time.Time
+	followed          bool // moved windows since the last reconcile
 
 	collapseC chan struct{}
 	flashC    chan struct{}

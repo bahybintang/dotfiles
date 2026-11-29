@@ -28,7 +28,8 @@ const searchFormat = "#{pane_id}\t#{@tmux_sidebar_role}\t#{" + clean + "@pane_de
 
 // loadSearch builds the content a search looks in (SPEC §5b): each pane's
 // description and keywords, command log, Claude transcript (delta reads,
-// kept between searches) and scrollback (freed when the search closes).
+// kept between searches), stored Claude prompts and scrollback (freed
+// when the search closes).
 // full (search opened, Ctrl-r) captures every pane's scrollback; the
 // periodic refresh re-captures only the panes whose history size or
 // last activity changed since their capture.
@@ -72,6 +73,14 @@ func (s *Sidebar) loadSearch(full bool) {
 			}
 		}
 		claudePane := len(s.byPane[id]) > 0 || namer.IsClaudeCmd(sp.Cmd)
+		if claudePane {
+			// The hooks' prompts: searchable even with no readable transcript.
+			var ring []string
+			if r, _, ok := namer.ReadRecord(namer.PromptFile(sock, id), sp.Pid); ok {
+				ring = namer.Prompts(r.Body)
+			}
+			p.Prompts = search.PromptLines(ring, sp.Prompt)
+		}
 		if path := f[4]; path != "" && claudePane && s.cfg.JobOn(jobs.TranscriptIdx) {
 			transcripts[id] = true
 			if t := s.transcripts[id]; t != nil && t.Path == path {

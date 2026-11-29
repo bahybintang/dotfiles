@@ -215,3 +215,56 @@ func TestCleanCached(t *testing.T) {
 		t.Errorf("cache grew to %d", n)
 	}
 }
+
+// A Claude pane with no transcript is found by its stored prompts (the
+// ring and the current preview, a prompt or a reply), marked like the
+// transcript; a prompt the transcript already holds is listed once.
+func TestPromptSource(t *testing.T) {
+	ring := []string{"fix the login redirect bug\nin the auth handler", "now add tests for the session refresh path"}
+	p := Pane{Prompts: PromptLines(ring, "now add tests for the session refresh path")}
+	if len(p.Prompts) != 3 {
+		t.Fatalf("preview repeating the ring kept: %q", p.Prompts)
+	}
+	for q, want := range map[string]string{
+		"redirect": "fix the login redirect bug",
+		"refresh":  "now add tests for the session refresh path",
+		"auth":     "in the auth handler",
+	} {
+		h, ok := Score([]string{"claude · api", "api", ""}, p, fuzzy.Parse(q))
+		if !ok || h.Glyph != GlyphTranscript || h.Snippet != want {
+			t.Errorf("/%s: %v %+v", q, ok, h)
+		}
+	}
+	// Every term within one line of a multi-line prompt.
+	if _, ok := Score([]string{"x"}, p, fuzzy.Parse("redirect handler")); ok {
+		t.Error("terms across prompt lines matched")
+	}
+	// A reply preview (cut with …) is searched too.
+	r := Pane{Prompts: PromptLines(nil, "I moved the cookie check into middleware…")}
+	if h, ok := Score([]string{"x"}, r, fuzzy.Parse("middleware")); !ok || h.Snippet != "I moved the cookie check into middleware…" {
+		t.Errorf("reply preview: %v %+v", ok, h)
+	}
+	// Dedupe: the transcript holds the prompt and the reply (the preview
+	// cut short); each is listed once, from the transcript.
+	d := Pane{
+		Transcript: []string{"fix the login redirect bug", "I moved the cookie check into middleware and added a test"},
+		Prompts:    PromptLines([]string{"fix the login redirect bug"}, "I moved the cookie check into   middleware…"),
+	}
+	for _, q := range []string{"redirect", "middleware"} {
+		h, _ := Score([]string{"x"}, d, fuzzy.Parse(q))
+		if len(h.Alts) != 1 {
+			t.Errorf("/%s listed %d times: %+v", q, len(h.Alts), h.Alts)
+		}
+	}
+	// Redacted: neither the line searched nor the snippet holds the key.
+	s := Pane{Prompts: PromptLines([]string{"set aws_access_key_id AKIAIOSFODNN7EXAMPLE for deploy"}, "clone https://ghp_abcdefghijklmnopqrstuvwxyz0123@github.com/x")}
+	for _, q := range []string{"deploy", "clone"} {
+		h, ok := Score([]string{"x"}, s, fuzzy.Parse(q))
+		if !ok || strings.Contains(h.Snippet, "IOSFODNN7") || strings.Contains(h.Snippet, "ghp_abc") || strings.Contains(Clean(h.Snippet), "ghp_abc") {
+			t.Errorf("/%s not redacted: %+v", q, h)
+		}
+	}
+	if _, ok := Score([]string{"x"}, s, fuzzy.Parse("IOSFODNN7")); ok {
+		t.Error("a redacted secret is searchable")
+	}
+}
