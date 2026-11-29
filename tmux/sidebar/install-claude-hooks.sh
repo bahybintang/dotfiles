@@ -65,14 +65,16 @@ function assert_is_installed {
 # Prints the merged settings on stdout.
 function merged_settings {
   local -r settings="$1"
+  # Our own entries are replaced, not merged by command: a hook whose command
+  # stays the same but whose matcher changes would otherwise never update.
   jq --slurpfile frag "$FRAGMENT" '
+    def ours: (.hooks // []) | any(.command | test("tmux-sidebar hook"));
     $frag[0] as $f
     | .preferredNotifChannel = $f.preferredNotifChannel
-    | .hooks = (.hooks // {})
+    | .hooks = ((.hooks // {}) | map_values(map(select(ours | not)))
+                | with_entries(select(.value | length > 0)))
     | reduce ($f.hooks | to_entries[]) as $e (.;
-        ([.hooks[$e.key][]?.hooks[]?.command]) as $have
-        | .hooks[$e.key] = ((.hooks[$e.key] // [])
-            + [$e.value[] | select(([.hooks[].command] - $have) | length > 0)]))
+        .hooks[$e.key] = ((.hooks[$e.key] // []) + $e.value))
   ' "$settings" || return 1
 }
 
