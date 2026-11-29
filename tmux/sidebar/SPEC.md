@@ -39,7 +39,7 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
   between glyph and count, two between items; zero counts hidden, `≡` always
   shown. Right side: buttons (compact, settings `⚙`, collapse `‹`). **[done]**
 - `/  search` row under it (expanded). **[done]**
-- **Window group**: header `▎ N  title` (no reserved glyph column on headers;
+- **Window group**: header `▎ N title` (one space; no reserved glyph column on headers;
   title one gap after the number), then items indented. **[done]**
 - **Panes** are listed only under windows with 2+ real panes, with dim
   `├ │ └` tree glyphs. Single-pane windows show the window's own item lines.

@@ -1120,10 +1120,10 @@ func (v View) header(i, w int, ctx bool) []seg {
 		name = style{fg: Overlay0}
 	}
 	n := numCell(r.Index)
-	// `▎ N  title`: the title one gap after the number column, no
-	// reserved glyph column (headers have no status glyph).
-	segs := []seg{v.bar(i, true), {n, num}, {"  ", style{}}}
-	lead := 1 + Width(n) + 2
+	// `▎ N title`: one space between number and title (two read as a
+	// gap); no reserved glyph column, headers have no status glyph.
+	segs := []seg{v.bar(i, true), {n, num}, {" ", style{}}}
+	lead := 1 + Width(n) + 1
 	if v.Edit != nil && v.Edit.Row == i && v.Edit.Pane < 0 {
 		return append(segs, editSegs(v.Edit, w-lead-rightPad)...)
 	}
