@@ -1,0 +1,355 @@
+#!/usr/bin/env bash
+#
+# clls: discover EKS clusters per AWS profile and write one kubeconfig per profile.
+#
+# Layout:   ~/.kube/configs/<customer>/<profile>.yaml
+# Context:  <profile>/<cluster>@<region>
+#
+# <customer> is the first dash-separated word of the profile name. kubeswitch shows
+# each context prefixed by its folder, e.g. "acme/acme-prod-devops/prod-eks@eu-west-1".
+#
+# The folders "archived" and "personal" are never touched.
+#
+# Optional config: ~/.config/clls/clls.conf (shell syntax)
+#   LEGACY_CUSTOMERS="acme other"   # customers still reached through a non-DevOps role;
+#                                   # used by --all only for accounts with no DevOps profile
+#   DEVOPS_ROLE="Kloia-DevOps"      # role name that marks the current access path
+#   JUMP_ACCOUNTS="123456789012"    # SSO accounts that only hold jump roles (skipped)
+#
+set -e
+
+if ((BASH_VERSINFO[0] < 4)); then
+  echo "clls: needs bash >= 4 (brew install bash)" >&2
+  exit 1
+fi
+
+SELF="$(command -v "$0" 2>/dev/null || echo "$0")"
+KUBE_DIR="${CLLS_DIR:-$HOME/.kube/configs}"
+CONF_FILE="${CLLS_CONF:-$HOME/.config/clls/clls.conf}"
+AWS_CONFIG="${AWS_CONFIG_FILE:-$HOME/.aws/config}"
+LOG_DIR="${CLLS_LOG_DIR:-$HOME/.cache/clls}"
+
+WARM_P="${CLLS_WARM_P:-4}"   # credential warm-up: hits SSO GetRoleCredentials / STS AssumeRole
+SCAN_P="${CLLS_SCAN_P:-16}"  # eks list-clusters, flat (profile, region) list; CPU bound locally
+WRITE_P="${CLLS_WRITE_P:-4}" # update-kubeconfig, across profiles; serial within a profile
+
+LEGACY_CUSTOMERS=""
+DEVOPS_ROLE="Kloia-DevOps"
+JUMP_ACCOUNTS=""
+# shellcheck disable=SC1090
+[[ -f "$CONF_FILE" ]] && source "$CONF_FILE"
+
+export AWS_RETRY_MODE="${AWS_RETRY_MODE:-adaptive}"
+export AWS_MAX_ATTEMPTS="${AWS_MAX_ATTEMPTS:-5}"
+export AWS_PAGER=""
+
+LOG_FILE=""
+
+log_info() { echo "  → $*" >&2; [[ -n "$LOG_FILE" ]] && echo "$(date -u +%FT%TZ) INFO  $*" >>"$LOG_FILE"; return 0; }
+log_warn() { echo "  ! $*" >&2; [[ -n "$LOG_FILE" ]] && echo "$(date -u +%FT%TZ) WARN  $*" >>"$LOG_FILE"; return 0; }
+log_error() { echo "  ✗ $*" >&2; [[ -n "$LOG_FILE" ]] && echo "$(date -u +%FT%TZ) ERROR $*" >>"$LOG_FILE"; return 0; }
+
+print_usage() {
+  cat >&2 <<'EOF'
+Usage:
+  AWS_PROFILE=<profile> clls [--dry-run]   refresh one profile
+  clls --all [--dry-run]                   sweep every DevOps profile (+ LEGACY_CUSTOMERS)
+  clls --list-profiles                     show which profiles --all would scan
+
+Per profile, after a scan:
+  clusters found          -> rewrite ~/.kube/configs/<customer>/<profile>.yaml
+  0 clusters              -> delete the file
+  scan failed             -> leave the file alone, report it
+With --all, additionally:
+  profile gone from ~/.aws/config        -> move its file to archived/
+  legacy profile superseded by DevOps     -> delete its file
+The previous version of a changed file is kept as <file>.bak.
+
+Tuning: CLLS_WARM_P (4), CLLS_SCAN_P (16), CLLS_WRITE_P (4), CLLS_DIR, CLLS_CONF
+EOF
+}
+
+customer_of() { echo "${1%%-*}"; }
+file_of() { echo "$KUBE_DIR/$(customer_of "$1")/$1.yaml"; }
+
+# profile <TAB> account <TAB> role <TAB> kind (assume|sso)
+profiles_tsv() {
+  awk '
+    /^\[profile /{ if (p!="") out(); p=$2; sub(/\]$/,"",p); a=""; r=""; k=""; next }
+    /^\[/{ if (p!="") out(); p=""; next }
+    p!="" && $1=="role_arn"      { split($3,x,":"); a=x[5]; r=$3; sub(/.*:role\//,"",r); sub(/.*\//,"",r); k="assume" }
+    p!="" && $1=="sso_account_id" && k!="assume" { a=$3; k="sso" }
+    p!="" && $1=="sso_role_name"  && k!="assume" { r=$3 }
+    function out(){ printf "%s\t%s\t%s\t%s\n", p, a, r, k }
+    END{ if (p!="") out() }
+  ' "$AWS_CONFIG"
+}
+
+# Profiles --all scans: every DevOps-role profile, SSO-direct profiles outside the jump
+# accounts, and LEGACY_CUSTOMERS profiles for accounts with no DevOps profile.
+select_profiles() {
+  local tsv
+  tsv="$(profiles_tsv)"
+  awk -F'\t' -v devops="$DEVOPS_ROLE" -v jump=" $JUMP_ACCOUNTS " -v legacy=" $LEGACY_CUSTOMERS " '
+    { P[NR]=$1; A[NR]=$2; R[NR]=$3; K[NR]=$4; n=NR
+      if ($4=="assume" && $3==devops) ic[$2]=1 }
+    END {
+      for (i=1;i<=n;i++) {
+        if (A[i]=="") continue
+        cust=P[i]; sub(/-.*/,"",cust)
+        if (K[i]=="assume" && R[i]==devops) print P[i]
+        else if (K[i]=="sso" && index(jump," " A[i] " ")==0 && R[i] !~ /Jump/) print P[i]
+        else if (K[i]=="assume" && !ic[A[i]] && index(legacy," " cust " ")>0) print P[i]
+      }
+    }' <<<"$tsv" | sort -u
+}
+
+# ---- worker subcommands (run through xargs) ---------------------------------
+
+# __warm <profile>: get credentials once so the cache serves the scan phase
+cmd_warm() {
+  local p="$1" err
+  if err="$(AWS_PROFILE="$p" aws sts get-caller-identity --query Account --output text 2>&1 >/dev/null)"; then
+    echo ok >"$WORK/warm/$p"
+  else
+    echo "$err" | tr '\n' ' ' | cut -c1-300 >"$WORK/warm/$p"
+  fi
+}
+
+# __regions <profile>: enabled regions of the account
+cmd_regions() {
+  local p="$1" out
+  out="$(AWS_PROFILE="$p" aws account list-regions \
+    --region-opt-status-contains ENABLED ENABLED_BY_DEFAULT \
+    --query 'Regions[].RegionName' --output text 2>/dev/null || true)"
+  if [[ -z "$out" ]]; then
+    out="$(AWS_PROFILE="$p" aws ec2 describe-regions --region us-east-1 \
+      --query 'Regions[].RegionName' --output text 2>/dev/null || true)"
+  fi
+  if [[ -z "$out" ]]; then
+    echo "cannot list regions" >"$WORK/fail/$p"
+    return 0
+  fi
+  local r
+  for r in $out; do printf '%s %s\n' "$p" "$r"; done >"$WORK/regions/$p"
+}
+
+# __scan <profile> <region>: eks list-clusters
+cmd_scan() {
+  local p="$1" r="$2" out rc=0
+  out="$(AWS_PROFILE="$p" aws eks list-clusters --region "$r" --query 'clusters[]' --output text 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    local c
+    for c in $out; do [[ "$c" == None ]] || printf '%s\n' "$c"; done >"$WORK/scan/$p@$r.ok"
+  elif grep -qE 'AccessDenied|UnauthorizedOperation|not authorized|UnrecognizedClientException|InvalidClientTokenId|security token included in the request is invalid' <<<"$out"; then
+    # SCP region deny or region not usable for this principal: not a failure of the profile
+    echo "$out" | tr '\n' ' ' | cut -c1-200 >"$WORK/scan/$p@$r.denied"
+  else
+    echo "$out" | tr '\n' ' ' | cut -c1-300 >"$WORK/scan/$p@$r.err"
+  fi
+}
+
+# __write <profile>: build the profile's kubeconfig from scan results
+cmd_write() {
+  local p="$1" file tmp region cluster ctx n=0 failed=0
+  file="$(file_of "$p")"
+  tmp="$WORK/out/$p.yaml"
+  : >"$WORK/out/$p.list"
+  for f in "$WORK"/scan/"$p"@*.ok; do
+    [[ -e "$f" ]] || continue
+    region="${f##*@}"; region="${region%.ok}"
+    while IFS= read -r cluster; do
+      [[ -n "$cluster" ]] || continue
+      ctx="$p/$cluster@$region"
+      if AWS_PROFILE="$p" aws eks update-kubeconfig --name "$cluster" --region "$region" \
+        --alias "$ctx" --kubeconfig "$tmp" >/dev/null 2>>"$WORK/out/$p.err"; then
+        echo "$ctx" >>"$WORK/out/$p.list"
+        n=$((n + 1))
+      else
+        failed=1
+      fi
+    done <"$f"
+  done
+  if ((failed)); then
+    echo "update-kubeconfig failed: $(tr '\n' ' ' <"$WORK/out/$p.err" | cut -c1-200)" >"$WORK/fail/$p"
+    return 0
+  fi
+  if ((n == 0)); then
+    if [[ -f "$file" ]]; then
+      if ((DRY_RUN)); then echo "$p" >>"$WORK/result/would-delete"; else
+        mv "$file" "$file.bak"; echo "$p" >>"$WORK/result/deleted"; fi
+    fi
+    return 0
+  fi
+  KUBECONFIG="$tmp" kubectl config unset current-context >/dev/null 2>&1 || true
+  chmod 600 "$tmp"
+  local old_ctx new_ctx
+  new_ctx="$(sort "$WORK/out/$p.list")"
+  old_ctx=""
+  [[ -f "$file" ]] && old_ctx="$(kubectl --kubeconfig "$file" config get-contexts -o name 2>/dev/null | sort)"
+  local verb=written
+  if [[ ! -f "$file" ]]; then verb=new; elif [[ "$old_ctx" == "$new_ctx" ]]; then verb=refreshed; else verb=changed; fi
+  if ((DRY_RUN)); then
+    printf '%s\t%s\t%s\n' "$verb" "$p" "$(tr '\n' ' ' <<<"$new_ctx")" >>"$WORK/result/would-write"
+    return 0
+  fi
+  mkdir -p "$(dirname "$file")"
+  [[ -f "$file" ]] && cp -p "$file" "$file.bak"
+  mv "$tmp" "$file"
+  printf '%s\t%s\t%s\n' "$verb" "$p" "$(tr '\n' ' ' <<<"$new_ctx")" >>"$WORK/result/written"
+}
+
+# ---- orchestration ------------------------------------------------------------
+
+run_pipeline() {
+  local profiles="$1" count
+  count="$(grep -c . <<<"$profiles" || true)"
+  mkdir -p "$WORK"/{warm,regions,scan,out,fail,result}
+  export WORK DRY_RUN KUBE_DIR
+
+  log_info "credentials: $count profile(s), $WARM_P at a time"
+  xargs -P "$WARM_P" -I{} "$SELF" __warm {} <<<"$profiles"
+  local ok_profiles="" p
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    if [[ "$(cat "$WORK/warm/$p" 2>/dev/null)" == ok ]]; then ok_profiles+="$p"$'\n'
+    else echo "credentials: $(cat "$WORK/warm/$p" 2>/dev/null)" >"$WORK/fail/$p"; fi
+  done <<<"$profiles"
+  ok_profiles="${ok_profiles%$'\n'}"
+  if [[ -z "$ok_profiles" ]]; then
+    log_error "no profile has working credentials (aws sso login --sso-session <name>?)"
+    report
+    return 1
+  fi
+
+  log_info "regions: $(grep -c . <<<"$ok_profiles") profile(s), $SCAN_P at a time"
+  xargs -P "$SCAN_P" -I{} "$SELF" __regions {} <<<"$ok_profiles"
+  local pairs
+  pairs="$(cat "$WORK"/regions/* 2>/dev/null || true)"
+  log_info "scan: $(grep -c . <<<"$pairs") profile/region pairs, $SCAN_P at a time"
+  [[ -n "$pairs" ]] && xargs -P "$SCAN_P" -L1 "$SELF" __scan <<<"$pairs"
+
+  # profile verdict: any .err -> failed; all regions denied -> failed; else ok
+  local writable=""
+  while IFS= read -r p; do
+    [[ -n "$p" && ! -f "$WORK/fail/$p" ]] || continue
+    local errs oks
+    errs="$(ls "$WORK"/scan/"$p"@*.err 2>/dev/null | wc -l | tr -d ' ')"
+    oks="$(ls "$WORK"/scan/"$p"@*.ok 2>/dev/null | wc -l | tr -d ' ')"
+    if ((errs > 0)); then
+      echo "scan error in $errs region(s): $(cat "$WORK"/scan/"$p"@*.err | head -1 | cut -c1-200)" >"$WORK/fail/$p"
+    elif ((oks == 0)); then
+      echo "eks:ListClusters denied in every region" >"$WORK/fail/$p"
+    else
+      writable+="$p"$'\n'
+    fi
+  done <<<"$ok_profiles"
+  writable="${writable%$'\n'}"
+
+  if [[ -n "$writable" ]]; then
+    log_info "kubeconfigs: $(grep -c . <<<"$writable") profile(s), $WRITE_P at a time"
+    xargs -P "$WRITE_P" -I{} "$SELF" __write {} <<<"$writable"
+  fi
+}
+
+# --all only: archive files of vanished profiles, drop superseded legacy files
+reconcile_files() {
+  local selected="$1" all_tsv f p cust
+  all_tsv="$(profiles_tsv)"
+  [[ -d "$KUBE_DIR" ]] || return 0
+  for f in "$KUBE_DIR"/*/*.yaml; do
+    [[ -e "$f" ]] || continue
+    cust="$(basename "$(dirname "$f")")"
+    [[ "$cust" == archived || "$cust" == personal ]] && continue
+    p="$(basename "$f" .yaml)"
+    if ! cut -f1 <<<"$all_tsv" | grep -qxF "$p"; then
+      if ((DRY_RUN)); then echo "$p" >>"$WORK/result/would-archive"; else
+        mkdir -p "$KUBE_DIR/archived"
+        mv "$f" "$KUBE_DIR/archived/$p.yaml"
+        echo "$p" >>"$WORK/result/archived"
+      fi
+    elif ! grep -qxF "$p" <<<"$selected"; then
+      # exists but not selected: delete only when a DevOps profile now covers its account
+      local acct
+      acct="$(awk -F'\t' -v p="$p" '$1==p{print $2}' <<<"$all_tsv")"
+      if awk -F'\t' -v a="$acct" -v d="$DEVOPS_ROLE" '$2==a && $3==d {f=1} END{exit !f}' <<<"$all_tsv"; then
+        if ((DRY_RUN)); then echo "$p" >>"$WORK/result/would-supersede"; else
+          mv "$f" "$f.bak"
+          echo "$p" >>"$WORK/result/superseded"
+        fi
+      fi
+    fi
+  done
+}
+
+report() {
+  local r="$WORK/result" label file
+  echo >&2
+  for pair in "written:Written" "would-write:Would write" "deleted:Deleted (0 clusters)" \
+    "would-delete:Would delete (0 clusters)" "archived:Archived (profile gone)" \
+    "would-archive:Would archive (profile gone)" "superseded:Removed (superseded by DevOps profile)" \
+    "would-supersede:Would remove (superseded by DevOps profile)"; do
+    file="${pair%%:*}"; label="${pair#*:}"
+    [[ -s "$r/$file" ]] || continue
+    echo "$label:" >&2
+    sort "$r/$file" | sed 's/^/  /' >&2
+  done
+  if compgen -G "$WORK/fail/*" >/dev/null; then
+    echo "Failed (files left untouched):" >&2
+    for file in "$WORK"/fail/*; do
+      printf '  %s: %s\n' "$(basename "$file")" "$(cut -c1-160 "$file")" >&2
+    done
+  fi
+  [[ -n "$LOG_FILE" ]] && cp -r "$r" "$LOG_DIR/$(basename "$LOG_FILE" .log).result" 2>/dev/null
+  [[ -n "$LOG_FILE" ]] && echo "Log: $LOG_FILE" >&2
+  return 0
+}
+
+main() {
+  case "$1" in
+    __warm) cmd_warm "$2"; return ;;
+    __regions) cmd_regions "$2"; return ;;
+    __scan) cmd_scan "$2" "$3"; return ;;
+    __write) cmd_write "$2"; return ;;
+  esac
+
+  local all=0 list=0
+  DRY_RUN=0
+  while (($#)); do
+    case "$1" in
+      --all) all=1 ;;
+      --dry-run|-n) DRY_RUN=1 ;;
+      --list-profiles) list=1 ;;
+      -h|--help) print_usage; return 0 ;;
+      *) log_error "unknown argument: $1"; print_usage; return 2 ;;
+    esac
+    shift
+  done
+
+  if ((list)); then select_profiles; return 0; fi
+
+  local profiles
+  if ((all)); then
+    profiles="$(select_profiles)"
+  else
+    if [[ -z "$AWS_PROFILE" ]]; then
+      log_error "set AWS_PROFILE, or use --all"
+      print_usage
+      return 2
+    fi
+    profiles="$AWS_PROFILE"
+  fi
+
+  mkdir -p "$LOG_DIR"
+  LOG_FILE="$LOG_DIR/clls-$(date +%Y%m%dT%H%M%S).log"
+  WORK="$(mktemp -d "${TMPDIR:-/tmp}/clls.XXXXXX")"
+  trap 'rm -rf "$WORK"' EXIT
+  log_info "target: $KUBE_DIR$( ((DRY_RUN)) && echo ' (dry run)')"
+
+  run_pipeline "$profiles" || { return 1; }
+  ((all)) && reconcile_files "$profiles"
+  report
+  ((DRY_RUN)) || echo "Re-run 's' in open shells to pick up changes." >&2
+}
+
+main "$@"
