@@ -31,19 +31,23 @@ func TestParseInput(t *testing.T) {
 func TestShouldName(t *testing.T) {
 	cases := []struct {
 		prompt, sid, named string
+		have               bool
 		name, reset        bool
 	}{
-		{"fix the login bug", "s1", "", true, false},
-		{"and also the tests", "s1", "s1", false, false},
-		{"new session prompt", "s2", "s1", true, false},
-		{"/clear", "s1", "s1", false, true},
-		{"/model haiku", "s1", "", false, false},
-		{"   ", "s1", "", false, false},
+		{"fix the login bug", "s1", "", false, true, false},
+		{"and also the tests", "s1", "s1", true, false, false},
+		{"new session prompt", "s2", "s1", true, true, false},
+		{"/clear", "s1", "s1", true, false, true},
+		{"/model haiku", "s1", "", false, false, false},
+		{"   ", "s1", "", false, false, false},
+		// no session id: the first prompt names, later ones do not
+		{"first prompt", "", "", false, true, false},
+		{"second prompt", "", "", true, false, false},
 	}
 	for _, c := range cases {
-		n, r := ShouldName(c.prompt, c.sid, c.named)
+		n, r := ShouldName(c.prompt, c.sid, c.named, c.have)
 		if n != c.name || r != c.reset {
-			t.Errorf("ShouldName(%q,%q,%q) = %v,%v want %v,%v", c.prompt, c.sid, c.named, n, r, c.name, c.reset)
+			t.Errorf("ShouldName(%q,%q,%q,%v) = %v,%v want %v,%v", c.prompt, c.sid, c.named, c.have, n, r, c.name, c.reset)
 		}
 	}
 }

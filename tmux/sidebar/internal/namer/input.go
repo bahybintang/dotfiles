@@ -21,7 +21,12 @@ type PaneInfo struct {
 	Cmd     string
 	Path    string
 	Pid     int
+	Claude  bool // a Claude Code session runs in it (registry match)
 }
+
+// RunsClaude reports whether the pane runs Claude now: only then is its
+// stored prompt current.
+func (p PaneInfo) RunsClaude() bool { return p.Claude || IsClaudeCmd(p.Cmd) }
 
 // LogEntry is one logged command.
 type LogEntry struct {
@@ -32,8 +37,9 @@ type LogEntry struct {
 
 // PromptEntry is a stored Claude task prompt.
 type PromptEntry struct {
-	Text string
-	Mod  time.Time
+	Text    string
+	Session string // Claude session id the prompt came from
+	Mod     time.Time
 }
 
 var shells = map[string]bool{"zsh": true, "bash": true, "sh": true, "fish": true, "dash": true, "ksh": true, "tcsh": true, "csh": true, "nu": true, "login": true}
@@ -70,7 +76,8 @@ func Folder(path, home string) (label, key string) {
 }
 
 // Gather merges what is known about a window's panes into one Input:
-// the Claude prompt wins (the active pane's, else the newest); otherwise
+// the Claude prompt wins (the active pane's, else the newest) if its pane
+// still runs Claude; otherwise
 // the last MaxCommands commands across all panes plus each pane's folder.
 func Gather(panes []PaneInfo, logs map[string][]LogEntry, prompts map[string]PromptEntry, folder func(string) (string, string)) Input {
 	var users []PaneInfo
@@ -94,9 +101,13 @@ func Gather(panes []PaneInfo, logs map[string][]LogEntry, prompts map[string]Pro
 	}
 	ref := users[0]
 	var best *PaneInfo
+	redacted := map[string]string{}
 	for i, p := range users {
 		pr, ok := prompts[p.ID]
-		if !ok || strings.TrimSpace(pr.Text) == "" {
+		if !ok || !p.RunsClaude() {
+			continue
+		}
+		if redacted[p.ID] = Redact(strings.TrimSpace(pr.Text)); redacted[p.ID] == "" {
 			continue
 		}
 		if best == nil || (p.Active && !best.Active) || (!best.Active && pr.Mod.After(prompts[best.ID].Mod)) {
@@ -104,7 +115,8 @@ func Gather(panes []PaneInfo, logs map[string][]LogEntry, prompts map[string]Pro
 		}
 	}
 	if best != nil {
-		in.Prompt = Redact(strings.TrimSpace(prompts[best.ID].Text))
+		in.Prompt = redacted[best.ID]
+		in.PromptPane = best.ID
 		ref = *best
 		if l, _ := folder(ref.Path); l != "" {
 			in.Folders = append([]string{l}, without(in.Folders, l)...)
@@ -119,7 +131,9 @@ func Gather(panes []PaneInfo, logs map[string][]LogEntry, prompts map[string]Pro
 			all = all[len(all)-MaxCommands:]
 		}
 		for _, e := range all {
-			in.Commands = append(in.Commands, Redact(e.Cmd))
+			if c := Redact(e.Cmd); c != "" {
+				in.Commands = append(in.Commands, c)
+			}
 		}
 		if !IsShellCmd(ref.Cmd) && !IsClaudeCmd(ref.Cmd) {
 			in.Fg = ref.Cmd
@@ -143,7 +157,7 @@ func without(xs []string, x string) []string {
 func ParseLog(text string) []LogEntry {
 	var out []LogEntry
 	for _, l := range strings.Split(text, "\n") {
-		f := strings.SplitN(l, "\t", 3)
+		f := strings.SplitN(l, "\t", 3) // the record header has no tabs
 		if len(f) != 3 || strings.TrimSpace(f[2]) == "" {
 			continue
 		}

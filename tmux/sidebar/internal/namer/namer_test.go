@@ -25,6 +25,10 @@ func TestSanitize(t *testing.T) {
 		"here is a label\nmore":               "here is a label",
 		"terraform vpc refactor":              "terraform vpc refactor",
 		"k8s · prod-eu":                       "k8s · prod-eu",
+		"eks upgrade for production":          "eks upgrade", // cut to fit, then "for" dropped
+		"login bug and":                       "login bug",
+		"payments of the":                     "", // one word left
+		"the sidebar":                         "the sidebar",
 	}
 	for in, want := range cases {
 		if got := Sanitize(in); got != want {

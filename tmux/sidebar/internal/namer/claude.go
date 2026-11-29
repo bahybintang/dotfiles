@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/ipc"
 )
 
 // ClaudeTimeout bounds one naming call.
@@ -74,12 +76,17 @@ func (claudeNamer) Name(ctx context.Context, in Input) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, ClaudeTimeout)
 	defer cancel()
+	dir, err := namerCwd()
+	if err != nil {
+		return "", err
+	}
+	// The prompt goes on stdin: argv is visible to every user in ps.
 	cmd := exec.CommandContext(ctx, bin, "-p", "--model", "haiku", "--no-session-persistence",
 		"--strict-mcp-config", "--setting-sources", "", "--tools", "",
-		"--system-prompt", SystemPrompt, "--output-format", "json", in.Text())
-	// Our own Claude hooks exit at once on this variable: no recursion.
-	cmd.Env = append(os.Environ(), "TMUX_SIDEBAR_NAMER=1")
-	cmd.Dir = os.TempDir() // no project CLAUDE.md
+		"--system-prompt", SystemPrompt, "--output-format", "json")
+	cmd.Stdin = strings.NewReader(in.Text())
+	cmd.Env = childEnv(os.Environ())
+	cmd.Dir = dir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = time.Second
@@ -91,4 +98,38 @@ func (claudeNamer) Name(ctx context.Context, in Input) (string, error) {
 		return "", fmt.Errorf("claude: %w", err)
 	}
 	return ParseClaudeJSON(out)
+}
+
+// childEnv is the environment of the claude child. Without TMUX/TMUX_PANE
+// it does not register itself in ~/.claude/sessions as a busy session of
+// the user's pane (a ghost spinner and a wrong name in the sidebar).
+// TMUX_SIDEBAR_NAMER=1 makes our own hooks exit at once: no recursion.
+func childEnv(env []string) []string {
+	drop := map[string]bool{"TMUX": true, "TMUX_PANE": true, "TMUX_SIDEBAR_SOCKET": true, "TMUX_SIDEBAR_NAMER": true}
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		if !drop[k] {
+			out = append(out, kv)
+		}
+	}
+	return append(out, "TMUX_SIDEBAR_NAMER=1")
+}
+
+// namerCwd is an empty private folder for the child to run in: no project
+// CLAUDE.md or settings can be picked up there (os.TempDir() may hold one
+// on Linux, where /tmp is shared).
+func namerCwd() (string, error) {
+	base, err := ipc.EnsureDir()
+	if err != nil {
+		return "", err
+	}
+	d := filepath.Join(base, "namer-cwd")
+	if err := os.Mkdir(d, 0o700); err != nil && !os.IsExist(err) {
+		return "", err
+	}
+	if err := ipc.CheckDir(d); err != nil {
+		return "", err
+	}
+	return d, nil
 }

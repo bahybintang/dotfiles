@@ -55,9 +55,11 @@ var attentionTypes = map[string]bool{
 func NeedsAttention(in Input) bool { return attentionTypes[in.NotificationType] }
 
 // ShouldName decides whether a prompt names the window: the first real
-// prompt of a session in this pane. named is the session id already named
-// there. Slash commands never name; /clear resets.
-func ShouldName(prompt, sessionID, named string) (name, reset bool) {
+// prompt of a session in this pane. named is the session id a model already
+// named this pane for, have whether there is such a record (an empty
+// session id counts once, so a hook input without one does not name on
+// every prompt). Slash commands never name; /clear resets.
+func ShouldName(prompt, sessionID, named string, have bool) (name, reset bool) {
 	p := strings.TrimSpace(prompt)
 	switch {
 	case p == "/clear" || strings.HasPrefix(p, "/clear "):
@@ -65,7 +67,7 @@ func ShouldName(prompt, sessionID, named string) (name, reset bool) {
 	case p == "" || strings.HasPrefix(p, "/"):
 		return false, false
 	}
-	return named != sessionID || sessionID == "", false
+	return !have || named != sessionID, false
 }
 
 const maxPrompt = 4000
@@ -76,11 +78,19 @@ func Main(args []string) int {
 	if os.Getenv("TMUX_SIDEBAR_NAMER") == "1" || os.Getenv("TMUX") == "" {
 		return 0
 	}
-	b, _ := io.ReadAll(io.LimitReader(os.Stdin, 8<<20))
-	in, _ := ParseInput(b)
-	event := in.HookEventName
+	var event string
 	if len(args) > 0 {
 		event = args[0]
+	}
+	// PostToolUse runs after every tool call and its stdin carries the whole
+	// tool output: it is never read (Claude does not need it drained).
+	var in Input
+	if event != "PostToolUse" {
+		b, _ := io.ReadAll(io.LimitReader(os.Stdin, 8<<20))
+		in, _ = ParseInput(b)
+		if event == "" {
+			event = in.HookEventName
+		}
 	}
 	pane := os.Getenv("TMUX_PANE")
 	if pane == "" {
@@ -90,14 +100,28 @@ func Main(args []string) int {
 		return 0
 	}
 	socket := tmux.SocketPath()
-	if event == "SessionStart" {
+	switch event {
+	case "SessionStart":
 		if in.Source == "clear" || in.Source == "startup" {
 			os.Remove(namer.NamedFile(socket, pane))
 		}
 		return 0
+	case "PostToolUse":
+		postToolUse(socket, pane)
+		return 0
+	case "Notification":
+		if !NeedsAttention(in) {
+			return 0
+		}
+	case "UserPromptSubmit", "Stop":
+	default:
+		return 0
 	}
-	out, err := tmux.Run("display-message", "-p", "-t", pane, "#{window_id}\t#{session_name}\t#{@badge}\t#{window_name}",
-		";", "list-clients", "-F", notify.ClientFormat)
+	q := []string{"display-message", "-p", "-t", pane, "#{window_id}\t#{session_name}\t#{@badge}\t#{pane_pid}\t#{window_name}"}
+	if event != "UserPromptSubmit" {
+		q = append(q, ";", "list-clients", "-F", notify.ClientFormat)
+	}
+	out, err := tmux.Run(q...)
 	if err != nil {
 		return 0
 	}
@@ -105,11 +129,12 @@ func Main(args []string) int {
 	if len(lines) == 0 {
 		return 0
 	}
-	w := strings.SplitN(lines[0], "\t", 4)
-	if len(w) != 4 {
+	w := strings.SplitN(lines[0], "\t", 5)
+	if len(w) != 5 {
 		return 0
 	}
-	win, sess, badge, wname := w[0], w[1], w[2], w[3]
+	win, sess, badge, wname := w[0], w[1], w[2], w[4]
+	panePid, _ := strconv.Atoi(w[3])
 	clients := notify.ParseClients(lines[1:])
 	var cmds []string
 	switch event {
@@ -118,35 +143,33 @@ func Main(args []string) int {
 			cmds = append(cmds, "set -wu -t "+win+" @badge")
 		}
 		namedPath := namer.NamedFile(socket, pane)
-		prev, _ := os.ReadFile(namedPath)
-		name, reset := ShouldName(in.Prompt, in.SessionID, strings.TrimSpace(string(prev)))
+		rec, _, have := namer.ReadRecord(namedPath, panePid)
+		name, reset := ShouldName(in.Prompt, in.SessionID, rec.Session, have)
 		if reset {
 			os.Remove(namedPath)
 		}
-		if name {
-			p := []rune(namer.Redact(strings.TrimSpace(in.Prompt)))
+		p := []rune(namer.Redact(strings.TrimSpace(in.Prompt)))
+		if name && len(p) > 0 && panePid > 0 {
 			if len(p) > maxPrompt {
 				p = p[:maxPrompt]
 			}
-			namer.WriteFile(namer.PromptFile(socket, pane), []byte(string(p)))
-			namer.WriteFile(namedPath, []byte(in.SessionID+"\n"))
+			namer.WriteFile(namer.PromptFile(socket, pane), namer.Record{Pid: panePid, Session: in.SessionID, Body: string(p)}.Encode())
+			if in.SessionID == "" {
+				// No id to tell sessions apart: one attempt per pane process.
+				namer.WriteFile(namedPath, namer.Record{Pid: panePid}.Encode())
+			}
+			// The namer writes the named record itself, after a model name.
 			spawn("name", "--window", win)
 		}
-	case "PostToolUse":
-		// Claude moved on after a permission prompt.
-		if badge == "attention" {
-			cmds = append(cmds, "set -wu -t "+win+" @badge")
-		}
 	case "Stop":
+		// An existing "!" stays: attention outranks done, and the question
+		// Claude asked is still unanswered until the next prompt or tool run.
 		if !notify.Watched(clients, win) && badge != "attention" {
 			cmds = append(cmds, "set -w -t "+win+" @badge done")
 		}
 		cmds = append(cmds, notify.ToastCmds(clients, win, "✓ "+sess+" · "+wname+" finished")...)
 		notify.Banner(clients, "Claude · "+sess, "✓ "+wname+" finished")
 	case "Notification":
-		if !NeedsAttention(in) {
-			return 0
-		}
 		if !notify.Watched(clients, win) {
 			cmds = append(cmds, "set -w -t "+win+" @badge attention")
 		}
@@ -177,6 +200,21 @@ func runCmds(cmds []string) {
 		a = append(a, "if-shell", "-F", "1", c)
 	}
 	tmux.Run(a...)
+}
+
+// postToolUse clears the attention badge of the pane's window: Claude
+// moved on after a permission prompt. One tmux call in the common case.
+func postToolUse(socket, pane string) {
+	out, err := tmux.Run("display-message", "-p", "-t", pane, "#{window_id}\t#{@badge}")
+	if err != nil {
+		return
+	}
+	win, badge, _ := strings.Cut(strings.TrimSpace(out), "\t")
+	if badge != "attention" || win == "" {
+		return
+	}
+	tmux.Run("set", "-wu", "-t", win, "@badge")
+	ipc.Broadcast(ipc.ServerKey(socket), "refresh "+win)
 }
 
 // spawn starts `tmux-sidebar <args>` detached: its own session, no stdio,

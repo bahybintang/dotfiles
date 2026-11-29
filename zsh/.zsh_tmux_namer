@@ -2,16 +2,18 @@
 #
 # Pure zsh: no process is spawned per command. Each pane keeps its last 20
 # command lines in $TMPDIR/tmux-sidebar-$UID/cmdlog/<socket>/<pane> as
-# "<epoch>\t<cwd>\t<command>", redacted before they touch the disk. The
-# namer merges the panes of a window. It is started in the background after
-# the 3rd command in a pane, and again when the pane's repo/folder changes
-# (it decides itself whether the window needs a new name).
-# Commands starting with a space are never logged.
+# "<epoch>\t<cwd>\t<command>", redacted before they touch the disk, after a
+# "#tsn pid=<shell pid>" header the namer uses to ignore a log left by an
+# earlier pane with the same id. The namer merges the panes of a window. It
+# is started in the background after the 3rd command in a pane, and again
+# when the pane's repo/folder changes (it decides itself whether the window
+# needs a new name). Commands starting with a space are never logged.
 
 [[ -n $TMUX && -n $TMUX_PANE ]] || return 0
 
 zmodload zsh/datetime 2>/dev/null || return 0
-zmodload -F zsh/files b:zf_mkdir 2>/dev/null || return 0
+zmodload -F zsh/files b:zf_mkdir b:zf_chmod 2>/dev/null || return 0
+zmodload -F zsh/system b:sysopen 2>/dev/null || return 0
 autoload -Uz add-zsh-hook
 
 typeset -g _tsn_bin=${TMUX_SIDEBAR_BIN:-$HOME/.local/bin/tmux-sidebar}
@@ -20,7 +22,7 @@ _tsn_dir=${_tsn_dir%/}/tmux-sidebar-$UID
 # Same key as namer.SockKey in the Go binary: the socket path, / -> _.
 typeset -g _tsn_file=$_tsn_dir/cmdlog/${${TMUX%%,*}//\//_}/${TMUX_PANE#%}
 typeset -ga _tsn_log=()
-typeset -gi _tsn_count=0
+typeset -gi _tsn_count=0 _tsn_ready=0
 typeset -g _tsn_root= _tsn_named_root=
 
 # _tsn_root: the git root above $PWD, else $PWD (stat calls only).
@@ -33,34 +35,74 @@ _tsn_chpwd() {
   _tsn_root=$PWD
 }
 
-# Mask secret-looking content. Mirrors namer.Redact in the Go binary.
+# Mask secret-looking content; an entry holding a private key comes back
+# empty. Mirrors namer.Redact rule for rule, in the same order: the Go test
+# TestRedactTable runs both and requires identical output.
 _tsn_redact() {
   emulate -L zsh -o extendedglob
-  local c=$1
-  c=${c//(#bi)([[:alnum:]_]#(token|secret|password|passwd|api_key|apikey)[[:alnum:]_]#=)[^[:space:]]##/${match[1]}***}
-  c=${c//(#bi)(--password[= ])[^[:space:]]##/${match[1]}***}
-  c=${c//(#b)([[:space:]]-p)[^[:space:]]##/${match[1]}***}
-  c=${c//(#bi)(authorization:[[:space:]]#)[^\"\']##/${match[1]}***}
+  local nl=$'\n'
+  local q="'"
+  # A value: a quoted string (spaces allowed) plus what is glued to it, or a
+  # run of non-space characters. Used as a pattern through ${~v}.
+  local v='(("[^"]#"|'$q'[^'$q']#'$q')[^[:space:]]#|[^[:space:]]##)'
+  local c=" $1"
+  if [[ $c == *-----BEGIN\ [A-Z0-9\ ]#PRIVATE\ KEY-----* ]]; then
+    REPLY=
+    return
+  fi
+  c=${c//eyJ[A-Za-z0-9_-]##.[A-Za-z0-9_-]##.[A-Za-z0-9_-]##/eyJ***}
+  c=${c//(#bi)((authorization|[A-Za-z0-9-]#-(token|key))[[:space:]]#:[[:space:]]#)[^\"\'$nl]##/${match[1]}***}
   c=${c//(#bi)(bearer[[:space:]]##)[^[:space:]\"\']##/${match[1]}***}
-  c=${c//AKIA[0-9A-Z](#c16)/AKIA***}
-  c=${c//sk-[A-Za-z0-9_-](#c8,)/sk-***}
+  c=${c//(#bi)([A-Za-z0-9_]#(token|secret|password|passwd|api(_|)key)[A-Za-z0-9_]#=)${~v}/${match[1]}***}
+  c=${c//(#bi)(--(password|token|secret|api-key|apikey|access-key|auth|pass)(=|[[:space:]]##))${~v}/${match[1]}***}
+  c=${c//(#b)([[:space:]](-u|--user)(=|[[:space:]]##|)[^[:space:]:\"\']##:)${~v}/${match[1]}***}
+  c=${c//(#b)([[:space:]]-p)[^[:space:]]##/${match[1]}***}
+  c=${c//(#bi)((aws_secret_access_key|aws_session_token)[[:space:]]##)${~v}/${match[1]}***}
+  c=${c//(#b)([A-Za-z][A-Za-z0-9+.-]#:\/\/[^[:space:]\/@:]##:)[^[:space:]\/@]##@/${match[1]}***@}
+  c=${c//(#bi)((password|passwd)([[:space:]]#[:=][[:space:]]#|[[:space:]]##))((\"[^\"]#\"|\'[^\']#\')[^[:space:]]#|[^[:space:]:=][^[:space:]]#)/${match[1]}***}
+  c=${c//(#b)(AKIA|ASIA)[0-9A-Z](#c16)/${match[1]}***}
+  c=${c//(#b)([^A-Za-z0-9])sk-[A-Za-z0-9_-](#c8,)/${match[1]}sk-***}
+  c=${c//github_pat_[A-Za-z0-9_](#c20,)/github_pat_***}
   c=${c//gh[pousr]_[A-Za-z0-9](#c20,)/gh_***}
+  c=${c//glpat-[A-Za-z0-9_-](#c8,)/glpat-***}
   c=${c//xox[abposr]-[A-Za-z0-9-]##/xox-***}
-  REPLY=$c
+  REPLY=${c# }
+}
+
+# _tsn_dir_ok: the state dir and the log's folder exist, are real
+# directories (not symlinks) owned by this user, and are private. Under a
+# shared /tmp another user could otherwise pre-create them to read the log.
+_tsn_dir_ok() {
+  local d
+  for d in $_tsn_dir $_tsn_dir/cmdlog ${_tsn_file:h}; do
+    [[ -e $d || -L $d ]] || zf_mkdir -m 700 $d 2>/dev/null || return 1
+    [[ -d $d && ! -L $d && -O $d ]] || return 1
+  done
+  if (( ! _tsn_ready )); then
+    zf_chmod 700 $_tsn_dir $_tsn_dir/cmdlog ${_tsn_file:h} 2>/dev/null || return 1
+    _tsn_ready=1
+  fi
 }
 
 _tsn_preexec() {
   emulate -L zsh -o extendedglob
-  local c=$1
+  local c=$1 fd
   [[ $c == [[:space:]]* || -z ${c//[[:space:]]/} ]] && return
   c=${c//[[:cntrl:]]/ }
+  # A pasted script only needs its start to be named; cut at a word so no
+  # secret is left half-masked.
+  (( $#c > 2000 )) && c=${${c[1,2000]}% *}
   _tsn_redact "$c"
+  [[ -n $REPLY ]] || return
   _tsn_log+=("$EPOCHSECONDS"$'\t'"$PWD"$'\t'"$REPLY")
   (( $#_tsn_log > 20 )) && _tsn_log=("${(@)_tsn_log[-20,-1]}")
-  if [[ ! -d ${_tsn_file:h} ]]; then
-    zf_mkdir -p -m 700 ${_tsn_file:h} 2>/dev/null || return
-  fi
-  print -rl -- "${_tsn_log[@]}" >| $_tsn_file 2>/dev/null
+  _tsn_dir_ok || return
+  # 0600 and never through a symlink.
+  sysopen -w -o creat,truncate,nofollow,cloexec -m 600 -u fd $_tsn_file 2>/dev/null || return
+  print -rl -u $fd -- "#tsn pid=$$" "${_tsn_log[@]}" 2>/dev/null
+  exec {fd}>&-
+  # A log written by an older version may still be 0644.
+  (( _tsn_ready == 1 )) && { zf_chmod 600 $_tsn_file 2>/dev/null; _tsn_ready=2 }
   (( ++_tsn_count ))
   if (( _tsn_count == 3 )) || [[ _tsn_count -gt 3 && $_tsn_root != $_tsn_named_root ]]; then
     _tsn_named_root=$_tsn_root

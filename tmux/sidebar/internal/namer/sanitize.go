@@ -12,6 +12,9 @@ const (
 	MaxWords = 4
 )
 
+// stopwords may not end a name.
+var stopwords = map[string]bool{"and": true, "of": true, "to": true, "the": true, "in": true, "for": true, "with": true, "on": true, "a": true}
+
 // Sanitize turns raw model output into a window name, or "" when it does
 // not look like one: first line, lowercase, emoji, quotes and trailing
 // punctuation stripped, 2-4 words, at most 24 characters, and only
@@ -47,6 +50,14 @@ func Sanitize(raw string) string {
 	// as two remain.
 	for len(words) > MinWords && len([]rune(strings.Join(words, " "))) > MaxLen {
 		words = words[:len(words)-1]
+	}
+	// Cutting can leave "payments api for"; a name that still ends on a
+	// stopword at two words is discarded.
+	for len(words) > 0 && stopwords[words[len(words)-1]] {
+		words = words[:len(words)-1]
+	}
+	if len(words) < MinWords {
+		return ""
 	}
 	s = strings.Join(words, " ")
 	if len([]rune(s)) > MaxLen {

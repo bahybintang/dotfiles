@@ -42,6 +42,7 @@ type Input struct {
 	Fg         string   // foreground command of the active pane ("" for a shell)
 	ClaudeName string   // Claude session name, for the local fallback
 	Key        string   // dominant folder (repo root or cwd) of the window
+	PromptPane string   // pane whose prompt is used; not sent to a model
 }
 
 // Empty reports whether there is nothing to name from.

@@ -2,6 +2,8 @@ package namer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -63,14 +65,15 @@ func Main(args []string) int {
 		}
 		win = w
 	}
-	unlock, ok := lockWindow(socket, win)
+	unlock, waited, ok := lockWindow(socket, win, lockWait)
 	if !ok {
-		return 0 // a run for this window is already going
+		return 0 // another run held the window for lockWait: it has the newer input
 	}
 	defer unlock()
 
-	out, err := tmux.Run("display-message", "-p", "-t", win, "#{@name_locked}\t#{@name_key}\t#{@name_fallback}",
-		";", "list-panes", "-t", win, "-F", "#{pane_id}\t#{pane_active}\t#{@tmux_sidebar}\t#{pane_pid}\t#{pane_current_command}\t#{pane_current_path}")
+	out, err := tmux.Run("display-message", "-p", "-t", win, "#{@name_locked}\t#{@name_key}\t#{@name_fallback}\t#{@name_input}",
+		";", "list-panes", "-t", win, "-F", "#{pane_id}\t#{pane_active}\t#{@tmux_sidebar}\t#{pane_pid}\t#{pane_current_command}\t#{pane_current_path}",
+		";", "list-panes", "-a", "-F", "live\t#{pane_id}")
 	if err != nil {
 		logf("%s: %v", win, err)
 		return 1
@@ -80,15 +83,20 @@ func Main(args []string) int {
 		return 1
 	}
 	opt := strings.Split(lines[0], "\t")
-	for len(opt) < 3 {
+	for len(opt) < 4 {
 		opt = append(opt, "")
 	}
-	locked, nameKey, fallback := opt[0] == "1", opt[1], opt[2] == "1"
+	locked, nameKey, fallback, lastInput := opt[0] == "1", opt[1], opt[2] == "1", opt[3]
 	if locked && !force && !print {
 		return 0
 	}
 	var panes []PaneInfo
+	live := map[string]bool{}
 	for _, l := range lines[1:] {
+		if id, ok := strings.CutPrefix(l, "live\t"); ok {
+			live[id] = true
+			continue
+		}
 		f := strings.SplitN(l, "\t", 6)
 		if len(f) != 6 {
 			continue
@@ -96,30 +104,31 @@ func Main(args []string) int {
 		pid, _ := strconv.Atoi(f[3])
 		panes = append(panes, PaneInfo{ID: f[0], Active: f[1] == "1", Sidebar: f[2] == "1", Pid: pid, Cmd: f[4], Path: f[5]})
 	}
+	if len(panes) > 0 && live[panes[0].ID] {
+		CleanStale(socket, live)
+	}
+	claudeName := markClaudePanes(panes)
 	logs := map[string][]LogEntry{}
 	prompts := map[string]PromptEntry{}
-	hasClaude := false
+	hasClaude := claudeName != ""
 	for _, p := range panes {
 		if p.Sidebar {
 			continue
 		}
-		if b, err := os.ReadFile(CmdLogFile(socket, p.ID)); err == nil {
-			logs[p.ID] = ParseLog(string(b))
+		if r, _, ok := ReadRecord(CmdLogFile(socket, p.ID), p.Pid); ok {
+			logs[p.ID] = ParseLog(r.Body)
 		}
-		if st, err := os.Stat(PromptFile(socket, p.ID)); err == nil {
-			b, _ := os.ReadFile(PromptFile(socket, p.ID))
-			prompts[p.ID] = PromptEntry{Text: string(b), Mod: st.ModTime()}
+		if !p.RunsClaude() {
+			continue // a prompt stored for an earlier Claude run in this pane is stale
 		}
-		if IsClaudeCmd(p.Cmd) {
-			hasClaude = true
+		hasClaude = true
+		if r, st, ok := ReadRecord(PromptFile(socket, p.ID), p.Pid); ok {
+			prompts[p.ID] = PromptEntry{Text: r.Body, Session: r.Session, Mod: st.ModTime()}
 		}
 	}
 	home, _ := os.UserHomeDir()
 	in := Gather(panes, logs, prompts, func(p string) (string, string) { return Folder(p, home) })
-	if name, ok := claudeSession(panes); ok {
-		hasClaude = true
-		in.ClaudeName = name
-	}
+	in.ClaudeName = claudeName
 	if auto && !force {
 		if hasClaude {
 			return 0 // Claude windows are named from the prompt, by the hook
@@ -130,6 +139,10 @@ func Main(args []string) int {
 	}
 	if in.Empty() {
 		return 0
+	}
+	hash := inputHash(in)
+	if waited && hash == lastInput && !force && !print {
+		return 0 // the run we waited for named from this same input
 	}
 	ids := LoadProviders(ConfigPath())
 	start := time.Now()
@@ -149,17 +162,28 @@ func Main(args []string) int {
 		logf("%s: %s skipped: %v", win, a.Provider, a.Err)
 	}
 	if res.Name == "" {
+		tmux.Run("set", "-w", "-t", win, "@name_input", hash)
 		return 1
 	}
 	logf("%s: %q by %s in %s", win, res.Name, res.Provider, took)
-	apply(win, res, in.Key, force)
+	apply(win, res, in.Key, hash, force)
+	if !res.Fallback && in.PromptPane != "" {
+		// Only a model name ends naming for this session; after a fallback
+		// the next prompt tries again.
+		for _, p := range panes {
+			if p.ID == in.PromptPane {
+				WriteFile(NamedFile(socket, p.ID), Record{Pid: p.Pid, Session: prompts[p.ID].Session}.Encode())
+			}
+		}
+	}
 	ipc.Broadcast(ipc.ServerKey(socket), "refresh "+win)
 	return 0
 }
 
 // apply renames the window unless someone locked it meanwhile (the model
 // call takes seconds), in one tmux command.
-func apply(win string, res Result, key string, force bool) {
+func apply(win string, res Result, key, hash string, force bool) {
+	input := "set -w -t " + win + " @name_input " + tmux.Quote(hash)
 	cmds := []string{
 		"rename-window -t " + win + " -- " + tmux.Quote(tmux.EscapeFormat(res.Name)),
 		"set -w -t " + win + " automatic-rename off",
@@ -171,56 +195,81 @@ func apply(win string, res Result, key string, force bool) {
 		cmds = append(cmds, "set -wu -t "+win+" @name_fallback")
 	}
 	if force {
-		cmds = append([]string{"set -wu -t " + win + " @name_locked"}, cmds...)
+		cmds = append([]string{"set -wu -t " + win + " @name_locked", input}, cmds...)
 		tmux.Run("if-shell", "-F", "1", joinTmux(cmds))
 		return
 	}
-	tmux.Run("if-shell", "-F", "-t", win, "#{@name_locked}", "", joinTmux(cmds))
+	tmux.Run("if-shell", "-F", "1", input, ";", "if-shell", "-F", "-t", win, "#{@name_locked}", "", joinTmux(cmds))
 }
 
 // joinTmux joins commands into one tmux command string.
 func joinTmux(cmds []string) string { return strings.Join(cmds, " ; ") }
 
-// claudeSession finds the session name of a Claude Code process running in one of
-// the panes. The pane id in the registry is trusted only when the pane's
-// process is Claude or its parent (pane ids are per server).
-func claudeSession(panes []PaneInfo) (string, bool) {
-	byPid := map[int]bool{}
-	for _, p := range panes {
+// markClaudePanes sets Claude on the panes running a Claude Code session
+// and returns the first session's name. The pane id in the registry is
+// trusted only when the pane's process is Claude or its parent (pane ids
+// are per server).
+func markClaudePanes(panes []PaneInfo) string {
+	byPid := map[int]int{}
+	for i, p := range panes {
 		if !p.Sidebar {
-			byPid[p.Pid] = true
+			byPid[p.Pid] = i + 1
 		}
 	}
+	name := ""
 	for _, s := range claude.Load(claude.Dir()) {
-		if byPid[s.Pid] || byPid[claude.Ppid(s.Pid)] {
-			return s.Name, true
+		i := byPid[s.Pid]
+		if i == 0 {
+			i = byPid[claude.Ppid(s.Pid)]
+		}
+		if i == 0 {
+			continue
+		}
+		panes[i-1].Claude = true
+		if name == "" {
+			name = s.Name
 		}
 	}
-	return "", false
+	return name
 }
 
-// lockWindow takes a non-blocking per-window lock.
-func lockWindow(socket, win string) (func(), bool) {
-	os.MkdirAll(ipc.Dir(), 0o700)
-	p := filepath.Join(ipc.Dir(), "namer-"+ipc.ServerKey(socket)+"-"+strings.TrimPrefix(win, "@")+".lock")
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o600)
+// inputHash identifies what a window was last named from (@name_input).
+func inputHash(in Input) string {
+	h := sha256.Sum256([]byte(in.Key + "\x00" + in.Text()))
+	return hex.EncodeToString(h[:8])
+}
+
+// lockWait is how long a run waits for another run on the same window.
+const lockWait = 3 * time.Second
+
+// lockWindow takes the per-window lock, waiting up to wait for a running
+// namer. waited reports that another run held it (it may have named from
+// the same input already).
+func lockWindow(socket, win string, wait time.Duration) (unlock func(), waited, ok bool) {
+	dir, err := ipc.EnsureDir()
 	if err != nil {
-		return func() {}, true
+		return nil, false, false
 	}
-	if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		f.Close()
-		return nil, false
+	p := filepath.Join(dir, "namer-"+ipc.ServerKey(socket)+"-"+strings.TrimPrefix(win, "@")+".lock")
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, false, false
 	}
-	return func() { syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, true
+	deadline := time.Now().Add(wait)
+	for syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		waited = true
+		if time.Now().After(deadline) {
+			f.Close()
+			return nil, true, false
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return func() { syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, waited, true
 }
 
 // logf appends one line to namer.log, keeping the file small.
 func logf(format string, a ...any) {
-	p := filepath.Join(ipc.Dir(), "namer.log")
-	if st, err := os.Stat(p); err == nil && st.Size() > 64<<10 {
-		os.Rename(p, p+".1")
-	}
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	f, err := ipc.OpenLog("namer.log", 64<<10, 32<<10)
 	if err != nil {
 		return
 	}
