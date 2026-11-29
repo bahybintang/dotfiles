@@ -50,16 +50,16 @@ func (w *Watcher) Set(paths []string) {
 		}
 	}
 	for _, p := range add {
-		w.set[p] = true
 		d := filepath.Dir(p)
-		w.refs[d]++
-		if _, ok := w.wds[d]; ok {
-			continue
-		}
-		wd, err := unix.InotifyAddWatch(w.fd, d, unix.IN_CREATE|unix.IN_MOVED_TO|unix.IN_CLOSE_WRITE|unix.IN_MODIFY)
-		if err == nil {
+		if _, ok := w.wds[d]; !ok {
+			wd, err := unix.InotifyAddWatch(w.fd, d, unix.IN_CREATE|unix.IN_MOVED_TO|unix.IN_CLOSE_WRITE|unix.IN_MODIFY)
+			if err != nil {
+				continue // not there now: the next Set tries again
+			}
 			w.wds[d], w.dirs[wd] = wd, d
 		}
+		w.set[p] = true
+		w.refs[d]++
 	}
 }
 

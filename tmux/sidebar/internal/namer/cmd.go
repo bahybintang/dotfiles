@@ -142,7 +142,7 @@ func Main(args []string) int {
 		r.panes = append(r.panes, PaneInfo{ID: f[0], Active: f[1] == "1", Sidebar: f[2] == "1", Pid: pid, Cmd: f[5], Path: f[10]})
 	}
 	if r.locked && !force && !print && cpane == "" && (pane == "" || r.opts[pane].Locked) {
-		return 0
+		return ExitNoCall
 	}
 	if len(r.panes) > 0 && live[r.panes[0].ID] {
 		CleanStale(socket, live)
@@ -191,11 +191,7 @@ func Main(args []string) int {
 	}
 	return r.exec(deps{
 		name: func(target string, in Input) Result {
-			// The row shows a spinner while @naming is set.
-			setNaming(target, true)
-			ipc.Broadcast(ipc.ServerKey(socket), "refresh "+win)
-			res, tried, took := chain(in)
-			setNaming(target, false)
+			res, tried, took := namingChain(target, in, chain, setNaming, func() { ipc.Broadcast(ipc.ServerKey(socket), "refresh "+win) })
 			for _, a := range tried {
 				logf("%s: %s skipped: %v", target, a.Provider, a.Err)
 			}
@@ -219,6 +215,7 @@ func Main(args []string) int {
 				logSkip(socket, target)
 			}
 		},
+		checked:   markChecked,
 		setWindow: func(res Result, key, hash string) { apply(win, res, key, hash, force) },
 		setInput:  func(hash string) { tmux.Run("set", "-w", "-t", win, "@name_input", hash) },
 		setShell:  applyShellPane,
@@ -227,6 +224,23 @@ func Main(args []string) int {
 		refresh:   func() { ipc.Broadcast(ipc.ServerKey(socket), "refresh "+win) },
 	})
 }
+
+// namingChain runs the provider chain with target's @naming set (the
+// row's spinner) and cleared by a defer, so a panic cannot leave it set.
+func namingChain(target string, in Input, chain func(Input) (Result, []Attempt, time.Duration),
+	mark func(target string, on bool), redraw func()) (Result, []Attempt, time.Duration) {
+	mark(target, true)
+	defer func() {
+		mark(target, false)
+		redraw()
+	}()
+	redraw()
+	return chain(in)
+}
+
+// ExitNoCall is the namer's exit status when it called no provider: the
+// refresh chain then tries the next due name in the same minute.
+const ExitNoCall = 3
 
 // clean replaces control characters in a format's value (see app.clean).
 const clean = "s/[[#:cntrl#:]]/ /:"
@@ -282,6 +296,10 @@ type deps struct {
 	// unchanged: a name was due but its input is the one it was last
 	// named from by a model, so no model call was made.
 	unchanged func(target string)
+	// checked records that a refresh looked at target and kept its name
+	// (@name_checked / @pane_name_checked), so it is not due again for
+	// another interval.
+	checked func(target string)
 }
 
 func (r *run) windowInput() Input {
@@ -330,6 +348,24 @@ func (r *run) onlyUser(pane string) bool {
 // exec decides which names this run sets and sets them, with at most one
 // model call per name and one call for a single-pane window's two names.
 func (r *run) exec(d deps) int {
+	called := false
+	name := d.name
+	d.name = func(target string, in Input) Result {
+		called = true
+		return name(target, in)
+	}
+	// keep reports whether a non-forced run must drop res: a fallback
+	// never replaces a model's name (the model was only unavailable).
+	keep := func(target string, res Result, modelNamed bool) bool {
+		if !r.force && res.Fallback && modelNamed {
+			logf("%s: fallback %q dropped, model name kept", target, res.Name)
+			if r.refresh {
+				d.checked(target)
+			}
+			return true
+		}
+		return false
+	}
 	in := r.windowInput()
 	var pin Input
 	if r.cpane != "" && !r.opts[r.cpane].Locked && (r.autoWin || r.force) {
@@ -338,11 +374,17 @@ func (r *run) exec(d deps) int {
 		if pin.Prompt != "" && r.opts[r.cpane].Input == inputHash(pin) && r.opts[r.cpane].Name != "" {
 			pin = Input{} // named by a model from this very prompt
 			d.unchanged(r.cpane)
+			if r.refresh {
+				d.checked(r.cpane)
+			}
 		}
 	}
 	sin, same := r.shellInput()
 	if same {
 		d.unchanged(r.spane)
+		if r.refresh {
+			d.checked(r.spane)
+		}
 	}
 	nameWindow := !(r.locked && !r.force) && !r.paneOnly && (r.autoWin || r.force)
 	if r.auto && !r.force {
@@ -366,6 +408,9 @@ func (r *run) exec(d deps) int {
 		// or any earlier one): no model call, --force included.
 		nameWindow = false
 		d.unchanged(r.win)
+		if r.refresh {
+			d.checked(r.win)
+		}
 	}
 	if nameWindow && !r.force && hash == r.lastInput && !r.fallback && pin.Prompt != "" && in.PromptPane != r.cpane {
 		nameWindow = false // the window's own input is unchanged: only the pane is new
@@ -392,10 +437,12 @@ func (r *run) exec(d deps) int {
 			sin = Input{}
 		}
 	}
+	paneNamed := func() bool { o := r.opts[r.spane]; return o.Name != "" && !o.Fallback }
 	if !sin.Empty() && !shared {
-		res := d.name(r.spane, sin)
-		d.setShell(r.spane, res, sin.Key, inputHash(sin))
-		refresh = refresh || res.Name != ""
+		if res := d.name(r.spane, sin); !keep(r.spane, res, paneNamed()) {
+			d.setShell(r.spane, res, sin.Key, inputHash(sin))
+			refresh = refresh || res.Name != ""
+		}
 	}
 	if nameWindow {
 		res := d.name(r.win, in)
@@ -409,10 +456,16 @@ func (r *run) exec(d deps) int {
 			}
 			return 1
 		}
-		d.setWindow(res, in.Key, hash)
-		if shared {
+		if shared && !keep(r.spane, res, paneNamed()) {
 			d.setShell(r.spane, res, sin.Key, inputHash(sin))
 		}
+		if keep(r.win, res, !r.fallback && r.nameKey != "" && r.winName != "") {
+			if refresh {
+				d.refresh()
+			}
+			return 0
+		}
+		d.setWindow(res, in.Key, hash)
 		if !res.Fallback && in.PromptPane != "" {
 			// Only a model name ends naming for this session; after a fallback
 			// the next prompt tries again.
@@ -426,7 +479,20 @@ func (r *run) exec(d deps) int {
 	if refresh {
 		d.refresh()
 	}
+	if !called {
+		return ExitNoCall
+	}
 	return 0
+}
+
+// markChecked records when a refresh last looked at a window (@N) or pane
+// (%N) and kept its name.
+func markChecked(target string) {
+	if strings.HasPrefix(target, "@") {
+		tmux.Run("set", "-w", "-t", target, "@name_checked", now())
+		return
+	}
+	tmux.Run("set", "-p", "-t", target, "@pane_name_checked", now())
 }
 
 // applyShellPane names a shell pane unless someone locked it meanwhile,
@@ -503,15 +569,17 @@ func searchOpts(scope, target, prefix string, res Result) []string {
 	return out
 }
 
-// setNaming marks a window (@N) or pane (%N) as being named (@naming),
-// for the sidebar's spinner.
+// setNaming marks a window (@N) or pane (%N) as being named (@naming,
+// the unix time it started), for the sidebar's spinner. The sidebar
+// ignores and clears a mark older than NamingStale: a namer killed
+// before its defer ran.
 func setNaming(target string, on bool) {
 	scope := "-p"
 	if strings.HasPrefix(target, "@") {
 		scope = "-w"
 	}
 	if on {
-		tmux.Run("set", scope, "-t", target, "@naming", "1")
+		tmux.Run("set", scope, "-t", target, "@naming", now())
 	} else {
 		tmux.Run("set", scope+"u", "-t", target, "@naming")
 	}
@@ -531,6 +599,10 @@ func Outcome(target string, res Result, tried []Attempt) (glyph, text string) {
 	}
 	return GlyphDone, "named " + target + " “" + res.Name + "”"
 }
+
+// NamingStale is the age at which an @naming mark is a leftover: no run
+// holds it that long (one provider call is bounded by ClaudeTimeout).
+const NamingStale = 2 * ClaudeTimeout
 
 // skipLogEvery bounds the "unchanged" log lines: one per item per hour.
 const skipLogEvery = time.Hour

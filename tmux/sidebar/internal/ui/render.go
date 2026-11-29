@@ -115,6 +115,7 @@ type View struct {
 	HoverCompact bool
 	NoPreviews   bool // settings: no prompt / reply preview lines
 	NoElapsed    bool // settings: no elapsed time on items
+	NoBranch     bool // settings: no branch line (a repo pane shows no info line for it)
 	// Settings is the open settings menu, nil when closed: it replaces
 	// the list.
 	Settings      *SettingsMenu
@@ -287,7 +288,9 @@ func (v View) infoLines(p PaneRow, w int) []piece {
 	var out []piece
 	switch {
 	case p.Branch != "":
-		out = append(out, piece{text: Truncate(BranchMark+" "+sanitize(p.Branch), tw), fg: Teal})
+		if !v.NoBranch {
+			out = append(out, piece{text: Truncate(BranchMark+" "+sanitize(p.Branch), tw), fg: Teal})
+		}
 	case p.Folder != "":
 		out = append(out, piece{text: TruncateLeft(sanitize(p.Folder), tw), fg: Overlay1})
 	}
@@ -1274,7 +1277,7 @@ func (v View) info(pc piece) []seg {
 	if h := pc.snip; h != nil {
 		// glyph, space, the line cut around its first match
 		tw := max(0, v.inner()-textCol-rightPad-2)
-		line := search.Clean(h.Snippet)
+		line := search.CleanCached(h.Glyph, h.Snippet)
 		pos := h.SnipPos
 		if line != strings.Join(strings.Fields(h.Snippet), " ") {
 			pos = nil // redaction moved the text: no highlight

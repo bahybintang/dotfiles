@@ -65,3 +65,33 @@ func TestWatcherSeesRenameOverHead(t *testing.T) {
 	case <-time.After(300 * time.Millisecond):
 	}
 }
+
+// A HEAD that is not there when watched (a repo still being cloned) is
+// tried again on the next Set, and then reports changes.
+func TestWatcherRetriesMissing(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "repo", ".git")
+	head := filepath.Join(dir, "HEAD")
+	w, err := New()
+	if err != nil {
+		t.Skip(err)
+	}
+	w.Set([]string{head})
+	os.MkdirAll(dir, 0o755)
+	os.WriteFile(head, []byte("ref: refs/heads/main\n"), 0o644)
+	w.Set([]string{head})
+	for drained := false; !drained; {
+		select {
+		case <-w.C:
+		case <-time.After(100 * time.Millisecond):
+			drained = true
+		}
+	}
+	lock := head + ".lock"
+	os.WriteFile(lock, []byte("ref: refs/heads/feature\n"), 0o644)
+	os.Rename(lock, head)
+	select {
+	case <-w.C:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no event: the missing HEAD was never watched")
+	}
+}

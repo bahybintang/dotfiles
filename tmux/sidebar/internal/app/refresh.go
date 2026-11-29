@@ -1,6 +1,7 @@
 package app
 
 import (
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -25,24 +26,27 @@ type RefreshCtx struct {
 	PromptAt func(p Pane) time.Time // when its Claude prompt was stored; zero none
 }
 
-// RefreshPick chooses the one name the minute's refresh renews, as the
-// arguments of `tmux-sidebar name`, or nil. A window or pane is due when a
-// namer named it at least Every ago, nobody locked it, and there is new
-// context since: refreshMinCommands commands for shell names, a newer
-// prompt for Claude ones. The oldest name goes first; the rest wait for
-// the next minute. The namer still skips an input it named from already.
-func RefreshPick(s Snapshot, byPane map[string][]claude.Session, c RefreshCtx) []string {
+// RefreshPick lists the names the minute's refresh may renew, oldest
+// first, each as the arguments of `tmux-sidebar name`. A window or pane is
+// due when a namer named it at least Every ago, no refresh kept its name
+// (@name_checked) within Every, nobody locked it, and there is new
+// context since it was named: refreshMinCommands commands for shell
+// names, a newer prompt for Claude ones. The namer still skips an input
+// it named from already, and marks it checked.
+func RefreshPick(s Snapshot, byPane map[string][]claude.Session, c RefreshCtx) [][]string {
 	if c.Every <= 0 {
 		return nil
 	}
-	var best []string
-	var bestAt int64
-	consider := func(at int64, args ...string) {
-		if best == nil || at < bestAt {
-			best, bestAt = args, at
-		}
+	type cand struct {
+		at   int64
+		args []string
 	}
-	due := func(at int64) bool { return at > 0 && c.Now.Sub(time.Unix(at, 0)) >= c.Every }
+	var picks []cand
+	consider := func(at int64, args ...string) { picks = append(picks, cand{at, args}) }
+	ago := func(at int64) time.Duration { return c.Now.Sub(time.Unix(at, 0)) }
+	due := func(at, checked int64) bool {
+		return at > 0 && ago(at) >= c.Every && (checked <= 0 || ago(checked) >= c.Every)
+	}
 	newCmds := func(ps []Pane, since int64) int {
 		n := 0
 		for _, p := range ps {
@@ -75,7 +79,7 @@ func RefreshPick(s Snapshot, byPane map[string][]claude.Session, c RefreshCtx) [
 	}
 	for _, w := range s.Windows {
 		users := s.UserPanes(w.ID)
-		if c.Windows && !w.Locked && due(w.NameAt) {
+		if c.Windows && !w.Locked && due(w.NameAt, w.CheckedAt) {
 			if (hasClaude(users) && newPrompt(users, w.NameAt)) || (!hasClaude(users) && newCmds(users, w.NameAt) >= refreshMinCommands) {
 				consider(w.NameAt, "--window", w.ID, "--refresh")
 			}
@@ -84,7 +88,7 @@ func RefreshPick(s Snapshot, byPane map[string][]claude.Session, c RefreshCtx) [
 			continue // a lone pane's name is the window's
 		}
 		for _, p := range users {
-			if p.NameLocked || !due(p.NameAt) {
+			if p.NameLocked || !due(p.NameAt, p.CheckedAt) {
 				continue
 			}
 			one := []Pane{p}
@@ -98,18 +102,29 @@ func RefreshPick(s Snapshot, byPane map[string][]claude.Session, c RefreshCtx) [
 			}
 		}
 	}
-	return best
+	sort.SliceStable(picks, func(i, j int) bool { return picks[i].at < picks[j].at })
+	out := make([][]string, len(picks))
+	for i, p := range picks {
+		out[i] = p.args
+	}
+	return out
 }
 
-// maybeRefresh is the name_refresh job, on the minute tick: one due name
-// per run, and only when the model budget allows a call (the rest wait
-// for a later minute). every is how old a name must be.
+// refreshChain is how many due names one minute's refresh may look at.
+// The namer exits namer.ExitNoCall when it made no model call (the input
+// was unchanged), and only then does the chain go on: one model call a
+// minute at most, and an unchanged name does not use up the minute.
+const refreshChain = 4
+
+// maybeRefresh is the name_refresh job, on the minute tick: the oldest
+// due names, one after another until one makes a model call, and only
+// when the model budget allows a call. every is how old a name must be.
 func (s *Sidebar) maybeRefresh(now time.Time, every time.Duration, budget bool) jobs.Result {
 	if !budget || every <= 0 {
 		return jobs.Result{}
 	}
 	sock := tmux.SocketPath()
-	args := RefreshPick(s.snap, s.byPane, RefreshCtx{
+	picks := RefreshPick(s.snap, s.byPane, RefreshCtx{
 		Now: now, Every: every,
 		Windows: s.cfg.JobOn(jobs.WindowNaming), Panes: s.cfg.JobOn(jobs.PaneNaming),
 		Logs: func(p Pane) []namer.LogEntry {
@@ -125,13 +140,27 @@ func (s *Sidebar) maybeRefresh(now time.Time, every time.Duration, budget bool) 
 			return time.Time{}
 		},
 	})
-	if args == nil {
+	if len(picks) == 0 {
 		return jobs.Result{}
 	}
-	logf("refresh: name %v", args)
-	s.runBackground(append([]string{"name"}, args...)...)
+	picks = picks[:min(len(picks), refreshChain)]
+	logf("refresh: name %v", picks)
+	s.tm.Run("run -b " + tmux.Quote(tmux.EscapeFormat(s.refreshCmd(picks))))
 	// The namer logs the outcome; the budget counts the call it may make.
 	return jobs.Result{Model: true}
+}
+
+// refreshCmd is the shell command that runs the picks in turn, going on
+// past a pick only when it exited namer.ExitNoCall.
+func (s *Sidebar) refreshCmd(picks [][]string) string {
+	var b strings.Builder
+	for i, args := range picks {
+		b.WriteString(s.selfCmd(append([]string{"name"}, args...)...) + " >/dev/null 2>&1")
+		if i < len(picks)-1 {
+			b.WriteString("; [ $? -eq " + strconv.Itoa(namer.ExitNoCall) + " ] || exit 0; ")
+		}
+	}
+	return b.String() + " || true"
 }
 
 // renameArgs are the `tmux-sidebar name` arguments that rename one row

@@ -4,7 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/fuzzy"
 )
@@ -74,7 +76,9 @@ func TestExtract(t *testing.T) {
 
 // Deltas: a second read takes only the new records; caps hold.
 func TestTranscriptUpdate(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "t.jsonl")
+	root := t.TempDir()
+	setRoot(t, root)
+	p := filepath.Join(root, "t.jsonl")
 	os.WriteFile(p, []byte(transcript), 0o600)
 	tr := &Transcript{Path: p}
 	tr.Update()
@@ -103,7 +107,55 @@ func TestTranscriptUpdate(t *testing.T) {
 		t.Errorf("caps: %d lines %d bytes", len(tr2.Lines), size)
 	}
 	// A missing file: nothing, no panic.
-	(&Transcript{Path: filepath.Join(t.TempDir(), "none")}).Update()
+	(&Transcript{Path: filepath.Join(root, "none")}).Update()
+}
+
+func setRoot(t *testing.T, root string) {
+	old := TranscriptRoot
+	TranscriptRoot = func() string { return root }
+	t.Cleanup(func() { TranscriptRoot = old })
+}
+
+// Only a regular file under the projects folder is read: not a FIFO (it
+// would block), not a symlink, not a file elsewhere. A record over
+// RecordMax is skipped and the ones after it still read.
+func TestTranscriptGuards(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "projects")
+	os.MkdirAll(filepath.Join(root, "p"), 0o700)
+	setRoot(t, root)
+	rec := `{"type":"user","message":{"content":"hello there"}}` + "\n"
+	outside := filepath.Join(base, "outside.jsonl")
+	os.WriteFile(outside, []byte(rec), 0o600)
+	link := filepath.Join(root, "p", "link.jsonl")
+	os.Symlink(outside, link)
+	fifo := filepath.Join(root, "p", "fifo.jsonl")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{outside, link, fifo, filepath.Join(root, "p", "..", "..", "outside.jsonl")} {
+		done := make(chan *Transcript, 1)
+		go func() { tr := &Transcript{Path: p}; tr.Update(); done <- tr }()
+		select {
+		case tr := <-done:
+			if len(tr.Lines) != 0 {
+				t.Errorf("%s read: %q", p, tr.Lines)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: Update blocked", p)
+		}
+	}
+	long := filepath.Join(root, "p", "long.jsonl")
+	huge := `{"type":"user","message":{"content":"` + strings.Repeat("z", RecordMax+10) + `"}}` + "\n"
+	os.WriteFile(long, []byte(rec+huge+`{"type":"user","message":{"content":"after the big one"}}`+"\n"), 0o600)
+	tr := &Transcript{Path: long}
+	tr.Update()
+	if strings.Join(tr.Lines, "|") != "hello there|after the big one" {
+		t.Errorf("long record: %q", tr.Lines)
+	}
+	if st, _ := os.Stat(long); tr.Off != st.Size() {
+		t.Errorf("offset %d of %d", tr.Off, st.Size())
+	}
 }
 
 func TestScrollbackCaps(t *testing.T) {
@@ -133,5 +185,33 @@ func TestScrollbackCaps(t *testing.T) {
 	}
 	if total > ScrollTotal {
 		t.Errorf("total %d", total)
+	}
+}
+
+// A hit's snippet is redacted once, then served from the cache.
+func TestCleanCached(t *testing.T) {
+	text := "curl -H 'Authorization: Bearer abcdefghijk' https://x"
+	a := CleanCached(GlyphCommand, text)
+	if a != Clean(text) || strings.Contains(a, "abcdefghijk") {
+		t.Fatalf("%q", a)
+	}
+	k := GlyphCommand + "\x00" + text
+	cleanCache.Lock()
+	cleanCache.m[k] = "sentinel"
+	cleanCache.Unlock()
+	if CleanCached(GlyphCommand, text) != "sentinel" {
+		t.Error("not cached")
+	}
+	if CleanCached(GlyphScrollback, text) != a {
+		t.Error("keyed by source")
+	}
+	for i := 0; i < cleanCacheMax+5; i++ {
+		CleanCached("x", strings.Repeat("y", i))
+	}
+	cleanCache.Lock()
+	n := len(cleanCache.m)
+	cleanCache.Unlock()
+	if n > cleanCacheMax {
+		t.Errorf("cache grew to %d", n)
 	}
 }

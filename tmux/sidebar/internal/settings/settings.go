@@ -28,15 +28,20 @@ type Settings struct {
 	Width          int      // width: 28..80
 	Previews       bool     // prompt_previews
 	Elapsed        bool     // elapsed_time
+	ShowBranch     bool     // show_branch: the branch line under an item
 	SearchDepth    int      // search_depth: scrollback lines a search reads per pane
 	// Jobs: each background job's switch and interval ([jobs.<id>]
 	// tables), declared in internal/jobs.
 	Jobs map[string]jobs.Conf
 }
 
+// MaxSearchDepth caps search_depth: capturing more scrollback per pane
+// makes one search refresh too slow for the control connection.
+const MaxSearchDepth = 1000
+
 // Default is the settings without a config file.
 func Default() Settings {
-	return Settings{NameAfter: 2, Providers: []string{"claude", "local"}, Width: 40, Previews: true, Elapsed: true, SearchDepth: 300,
+	return Settings{NameAfter: 2, Providers: []string{"claude", "local"}, Width: 40, Previews: true, Elapsed: true, ShowBranch: true, SearchDepth: 300,
 		Jobs: jobs.Defaults()}
 }
 
@@ -112,11 +117,13 @@ func Parse(text string) (Settings, map[string]bool) {
 			s.Previews = parseBool(v, s.Previews)
 		case "elapsed_time":
 			s.Elapsed = parseBool(v, s.Elapsed)
+		case "show_branch":
+			s.ShowBranch = parseBool(v, s.ShowBranch)
 		}
 	}
 	s.NameAfter = min(max(s.NameAfter, 1), 20)
 	s.Width = min(max(s.Width, 28), 80)
-	s.SearchDepth = min(max(s.SearchDepth, 0), 5000)
+	s.SearchDepth = min(max(s.SearchDepth, 0), MaxSearchDepth)
 	for id, kv := range tables(text, "jobs.") {
 		d, ok := jobs.Get(id)
 		if !ok {
@@ -156,6 +163,7 @@ func (s Settings) Values() [][2]string {
 		{"prompt_previews", b(s.Previews)},
 		{"search_depth", strconv.Itoa(s.SearchDepth)},
 		{"elapsed_time", b(s.Elapsed)},
+		{"show_branch", b(s.ShowBranch)},
 	}
 }
 
@@ -195,27 +203,81 @@ func (s Settings) TmuxCmds(only map[string]bool) []string {
 	return out
 }
 
-// Save writes s into the config file, keeping every line it does not own.
-func (s Settings) Save() error {
+// Set changes one setting in the file: it reads the file afresh, applies
+// change to what the file says, and writes back only key (a menu key:
+// "width", "job:<id>", "every:<id>"...), so a change made meanwhile by
+// another sidebar or by hand survives. It returns the settings after the
+// change; on an error they still hold the change, for this run.
+func Set(key string, change func(*Settings)) (Settings, error) {
 	path := Path()
 	b, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
-		return err
+		s := Default()
+		change(&s)
+		return s, err
 	}
-	return writeAtomic(path, []byte(UpdateJobs(Update(string(b), s.Values()), s)))
+	text := string(b)
+	s, _ := Parse(text)
+	change(&s)
+	out, err := SetKey(text, key, s)
+	if err != nil {
+		return s, err
+	}
+	if out == text {
+		return s, nil
+	}
+	return s, writeAtomic(path, []byte(out))
 }
 
-// UpdateJobs writes each job's [jobs.<id>] table: enabled, and interval
-// when the job has one. Other keys in the table and other tables stay.
-func UpdateJobs(text string, s Settings) string {
-	for _, d := range jobs.All {
-		kvs := [][2]string{{"enabled", strconv.FormatBool(s.JobOn(d.ID))}}
-		if e := s.JobEvery(d.ID); e > 0 && len(d.Intervals) > 0 {
-			kvs = append(kvs, [2]string{"interval", strconv.Quote(fmtEvery(e))})
-		}
-		text = updateTable(text, "jobs."+d.ID, kvs)
+// SetKey writes one setting's value from s into text: a top-level key, or
+// a job's enabled ("job:<id>") or interval ("every:<id>") in its table.
+func SetKey(text, key string, s Settings) (string, error) {
+	if id, ok := strings.CutPrefix(key, "job:"); ok {
+		return updateTable(text, "jobs."+id, [][2]string{{"enabled", strconv.FormatBool(s.JobOn(id))}}), nil
 	}
-	return text
+	if id, ok := strings.CutPrefix(key, "every:"); ok {
+		return updateTable(text, "jobs."+id, [][2]string{{"interval", strconv.Quote(fmtEvery(s.JobEvery(id)))}}), nil
+	}
+	for _, kv := range s.Values() {
+		if kv[0] == key {
+			return Update(text, [][2]string{kv})
+		}
+	}
+	return text, fmt.Errorf("settings: unknown key %q", key)
+}
+
+// Changed lists the TmuxCmds keys whose values differ between a and b:
+// top-level keys by name, a job as "jobs.<id>".
+func Changed(a, b Settings) map[string]bool {
+	out := map[string]bool{}
+	av, bv := a.Values(), b.Values()
+	for i := range av {
+		if av[i] != bv[i] {
+			out[av[i][0]] = true
+		}
+	}
+	for _, d := range jobs.All {
+		if a.JobOn(d.ID) != b.JobOn(d.ID) || a.JobEvery(d.ID) != b.JobEvery(d.ID) {
+			out["jobs."+d.ID] = true
+		}
+	}
+	return out
+}
+
+// Stamp identifies the file's version (modification time and size), so a
+// caller can reload only when it changed; zero when there is no file.
+type Stamp struct {
+	Mod  time.Time
+	Size int64
+}
+
+// CurrentStamp stats the settings file.
+func CurrentStamp() Stamp {
+	st, err := os.Stat(Path())
+	if err != nil {
+		return Stamp{}
+	}
+	return Stamp{st.ModTime(), st.Size()}
 }
 
 // updateTable sets keys inside [name], adding the table at the end when
@@ -318,35 +380,35 @@ func fmtEvery(d time.Duration) string {
 
 // Update replaces the value of each key in text (a top-level key, a
 // multi-line array included) or adds it before the first [table]; all
-// other lines, comments included, stay.
-func Update(text string, kvs [][2]string) string {
+// other lines, comments included, stay. A key whose current value is
+// malformed (an array or string never closed) is left as it is, and
+// reported: rewriting it would swallow the lines after it.
+func Update(text string, kvs [][2]string) (string, error) {
 	lines := strings.Split(text, "\n")
 	if text == "" {
 		lines = nil
 	}
+	var errs []string
 	for _, kv := range kvs {
 		key, val := kv[0], kv[1]
-		start, end := -1, -1
+		start, end, bad := -1, -1, false
 		for i := 0; i < len(lines); i++ {
 			t := strings.TrimSpace(lines[i])
-			if strings.HasPrefix(t, "[") && !strings.Contains(t, "=") {
+			if isTable(t) {
 				break // a table: the top level ends
 			}
 			k, v, ok := strings.Cut(stripComment(t), "=")
 			if !ok || strings.TrimSpace(k) != key {
 				continue
 			}
-			start, end = i, i
-			v = strings.TrimSpace(v)
-			if strings.HasPrefix(v, "[") && !strings.Contains(v, "]") {
-				for end+1 < len(lines) {
-					end++
-					if strings.Contains(stripComment(lines[end]), "]") {
-						break
-					}
-				}
-			}
+			start = i
+			end, ok = valueEnd(lines, i, v)
+			bad = !ok
 			break
+		}
+		if bad {
+			errs = append(errs, fmt.Sprintf("%s: malformed value on line %d, not rewritten", key, start+1))
+			continue
 		}
 		line := key + " = " + val
 		if start >= 0 {
@@ -373,30 +435,79 @@ func Update(text string, kvs [][2]string) string {
 	if !strings.HasSuffix(out, "\n") {
 		out += "\n"
 	}
-	return out
+	if len(errs) > 0 {
+		return out, fmt.Errorf("settings: %s", strings.Join(errs, "; "))
+	}
+	return out, nil
+}
+
+// isTable reports whether a trimmed line is a [table] header.
+func isTable(t string) bool { return strings.HasPrefix(t, "[") && !strings.Contains(t, "=") }
+
+// isKeyLine reports whether a trimmed line starts a `key = value` pair.
+func isKeyLine(t string) bool {
+	k, _, ok := strings.Cut(t, "=")
+	k = strings.TrimSpace(k)
+	if !ok || k == "" {
+		return false
+	}
+	for _, r := range k {
+		if !(r == '_' || r == '-' || r == '.' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// valueEnd is the last line of the value that starts on line i (v: the
+// text after its "="): line i itself, or the line closing a multi-line
+// array. ok is false for a value never closed: a string without its
+// closing quote, or an array still open at the next table header, the
+// next key line, or the end of the file.
+func valueEnd(lines []string, i int, v string) (end int, ok bool) {
+	v = strings.TrimSpace(stripComment(v))
+	if strings.HasPrefix(v, `"`) && (len(v) < 2 || !strings.HasSuffix(v, `"`)) {
+		return i, false
+	}
+	if !strings.HasPrefix(v, "[") || strings.Contains(v, "]") {
+		return i, true
+	}
+	for j := i + 1; j < len(lines); j++ {
+		t := strings.TrimSpace(stripComment(lines[j]))
+		if isTable(t) || isKeyLine(t) {
+			return i, false
+		}
+		if strings.Contains(t, "]") {
+			return j, true
+		}
+	}
+	return i, false
 }
 
 // topLevel returns the top-level `key = value` pairs, multi-line arrays
-// joined, up to the first [table].
+// joined, up to the first [table]. A malformed value is left out (its
+// key keeps the default) and the lines after it are still read.
 func topLevel(text string) map[string]string {
 	out := map[string]string{}
 	lines := strings.Split(text, "\n")
 	for i := 0; i < len(lines); i++ {
 		t := strings.TrimSpace(stripComment(lines[i]))
-		if strings.HasPrefix(t, "[") && !strings.Contains(t, "=") {
+		if isTable(t) {
 			break
 		}
 		k, v, ok := strings.Cut(t, "=")
 		if !ok {
 			continue
 		}
-		v = strings.TrimSpace(v)
-		if strings.HasPrefix(v, "[") {
-			for !strings.Contains(v, "]") && i+1 < len(lines) {
-				i++
-				v += " " + strings.TrimSpace(stripComment(lines[i]))
-			}
+		end, ok := valueEnd(lines, i, v)
+		if !ok {
+			continue
 		}
+		v = strings.TrimSpace(v)
+		for j := i + 1; j <= end; j++ {
+			v += " " + strings.TrimSpace(stripComment(lines[j]))
+		}
+		i = end
 		out[strings.TrimSpace(k)] = v
 	}
 	return out
@@ -450,8 +561,17 @@ func parseList(v string) []string {
 }
 
 // writeAtomic replaces path with b (0600): a temp file in the same folder,
-// opened O_EXCL|O_NOFOLLOW, then renamed over it.
+// opened O_EXCL|O_NOFOLLOW, synced, then renamed over it. A symlinked
+// config (a dotfiles checkout) is written at its target, so the link
+// stays a link.
 func writeAtomic(path string, b []byte) error {
+	if st, err := os.Lstat(path); err == nil && st.Mode()&os.ModeSymlink != 0 {
+		real, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return fmt.Errorf("settings: %w", err)
+		}
+		path = real
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -464,6 +584,9 @@ func writeAtomic(path string, b []byte) error {
 		return err
 	}
 	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -473,6 +596,10 @@ func writeAtomic(path string, b []byte) error {
 	if err != nil {
 		os.Remove(tmp)
 		return fmt.Errorf("settings: %w", err)
+	}
+	if d, err := os.Open(dir); err == nil {
+		d.Sync() // the rename itself; best effort
+		d.Close()
 	}
 	return nil
 }

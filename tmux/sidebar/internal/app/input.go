@@ -944,7 +944,7 @@ func (s *Sidebar) openSearch() {
 	if s.transcripts == nil {
 		s.transcripts = map[string]*search.Transcript{}
 	}
-	s.loadSearch()
+	s.loadSearch(true)
 	if s.searchT == nil {
 		s.searchT = time.NewTicker(searchEvery)
 	}
@@ -972,7 +972,7 @@ func (s *Sidebar) searchKey(k ui.Key) bool {
 		}
 		return true
 	case "ctrl-r":
-		s.loadSearch()
+		s.loadSearch(true)
 		return true
 	case "enter":
 		if _, ok := s.cursorHit(); ok {

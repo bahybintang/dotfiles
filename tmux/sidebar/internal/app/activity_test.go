@@ -144,3 +144,27 @@ func hasArgs(c string, args ...string) bool {
 	}
 	return true
 }
+
+// A stale @naming mark (a namer killed before it cleared it) neither
+// shows a spinner nor starts the ticker, and the sidebar unsets it; a
+// fresh one does both.
+func TestStaleNamingIgnored(t *testing.T) {
+	s := testSidebar(ui.ExpandedWidth)
+	defer stop(s)
+	old := time.Now().Add(-2 * namer.NamingStale).Unix()
+	s.snap.Panes[3].Naming, s.snap.Panes[3].NamingAt = true, old
+	s.snap.Windows[2].Naming, s.snap.Windows[2].NamingAt = true, 1 // "1" from an older namer
+	s.buildRows()
+	if s.spinT != nil || s.running() != 0 {
+		t.Errorf("stale mark started the ticker: running %d", s.running())
+	}
+	if got := strings.Join(cmds(s).cmds, ","); !strings.Contains(got, "set -pu -t %3 @naming") || !strings.Contains(got, "set -wu -t @3 @naming") {
+		t.Errorf("not cleared: %v", got)
+	}
+	s.snap.Panes[3].Naming, s.snap.Panes[3].NamingAt = true, time.Now().Unix()
+	s.buildRows()
+	if s.spinT == nil || s.running() != 1 {
+		t.Errorf("fresh mark: ticker %v running %d", s.spinT != nil, s.running())
+	}
+	s.spinT.Stop()
+}

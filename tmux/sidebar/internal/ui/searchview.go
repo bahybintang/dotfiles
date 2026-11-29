@@ -216,7 +216,7 @@ func hlSegs(text string, pos []int, w int, base style) []seg {
 // snippetLine is a content hit under an item: the source glyph, then the
 // matched line around the match, redacted, matches highlighted.
 func snippetLine(h *search.Hit, w int) piece {
-	return piece{kind: pieceInfo, text: h.Glyph + " " + search.Clean(h.Snippet), fg: Overlay0, snip: h}
+	return piece{kind: pieceInfo, text: h.Glyph + " " + search.CleanCached(h.Glyph, h.Snippet), fg: Overlay0, snip: h}
 }
 
 // fuzzySnippet is fuzzy.Snippet: the line cut to w cells around pos.

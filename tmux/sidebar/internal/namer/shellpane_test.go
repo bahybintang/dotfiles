@@ -65,6 +65,7 @@ type fakeDeps struct {
 	shell  map[string]Result
 	claude map[string]string
 	same   []string // targets skipped as unchanged
+	check  []string // targets marked checked by a refresh
 }
 
 func (f *fakeDeps) deps() deps {
@@ -82,6 +83,7 @@ func (f *fakeDeps) deps() deps {
 		markNamed: func(string) {},
 		refresh:   func() {},
 		unchanged: func(target string) { f.same = append(f.same, target) },
+		checked:   func(target string) { f.check = append(f.check, target) },
 	}
 }
 
@@ -305,7 +307,7 @@ func TestZshTriggerCount(t *testing.T) {
 	if _, err := os.Stat(src); err != nil {
 		t.Skip("zsh logger not found:", err)
 	}
-	run := func(conf, want string) (string, string) {
+	run := func(conf, want, cooldown string) (string, string) {
 		dir := t.TempDir()
 		calls := filepath.Join(dir, "calls")
 		bin := filepath.Join(dir, "fake-sidebar")
@@ -333,11 +335,13 @@ cd "$2/.git"
 _tsn_preexec "ls"; n "$@" $want[4]
 cd "$3"
 _tsn_preexec "ls"; n "$@" $want[5]
-_tsn_preexec "ls -la"; n "$@" $want[6]`
+_tsn_preexec "ls -la"; n "$@" $want[6]
+_tsn_spawned_at=$(( EPOCHSECONDS - 61 )) # a minute later
+_tsn_preexec "pwd"; n "$@" $want[7]`
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, zsh, "-f", "-c", script, "zsh", src, a, b, calls, want)
-		cmd.Env = append(os.Environ(), "TMUX=/nonexistent/sock,1,0", "TMUX_PANE=%7", "TMPDIR="+dir, "TMUX_SIDEBAR_BIN="+bin, "XDG_CONFIG_HOME="+filepath.Join(dir, "xdg"))
+		cmd.Env = append(os.Environ(), "TMUX=/nonexistent/sock,1,0", "TMUX_PANE=%7", "TMPDIR="+dir, "TMUX_SIDEBAR_BIN="+bin, "XDG_CONFIG_HOME="+filepath.Join(dir, "xdg"), "TMUX_SIDEBAR_NAMER_COOLDOWN="+cooldown)
 		out, err := cmd.Output()
 		if err != nil {
 			t.Fatalf("zsh: %v", err)
@@ -346,17 +350,22 @@ _tsn_preexec "ls -la"; n "$@" $want[6]`
 		return strings.TrimSpace(string(out)), string(b2)
 	}
 	// 2nd command: first run; cd within the same repo: none; cd to
-	// another folder: a second.
-	got, calls := run("", "0 1 1 1 2 2")
-	if got != "0 1 1 1 2 2" {
+	// another folder: a second (no cooldown).
+	got, calls := run("", "0 1 1 1 2 2 2", "0")
+	if got != "0 1 1 1 2 2 2" {
 		t.Fatalf("namer runs after each command = %q", got)
 	}
 	if !strings.Contains(calls, "name --pane %7 --auto") {
 		t.Errorf("call %q", calls)
 	}
 	// The settings' name_after moves the first run.
-	if got, _ := run("# x\nname_after = 3 # three\n[t]\nname_after = 1\n", "0 0 1 1 2 2"); got != "0 0 1 1 2 2" {
+	if got, _ := run("# x\nname_after = 3 # three\n[t]\nname_after = 1\n", "0 0 1 1 2 2 2", "0"); got != "0 0 1 1 2 2 2" {
 		t.Errorf("name_after = 3: runs %q", got)
+	}
+	// The default one-minute cooldown: the folder change right after the
+	// first run waits, and is named by the first command a minute later.
+	if got, _ := run("", "0 1 1 1 1 1 2", ""); got != "0 1 1 1 1 1 2" {
+		t.Errorf("cooldown: runs %q", got)
 	}
 }
 
@@ -439,5 +448,94 @@ func TestParseReply(t *testing.T) {
 	}
 	if got := LocalKeywords(Input{Commands: []string{"kubectl get pods", "helm list"}, Folders: []string{"infra"}}); got != "kubectl helm infra" {
 		t.Errorf("local %q", got)
+	}
+}
+
+// A non-forced run never replaces a model's name with a fallback: the
+// result is dropped (a refresh marks the item checked), @name_at stays.
+// A fallback name, or --force, still takes it.
+func TestFallbackKeepsModelName(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir()) // the namer log
+	panes := []PaneInfo{{ID: "%2", Cmd: "zsh", Path: "/h/dotfiles"}, {ID: "%3", Cmd: "zsh", Path: "/h"}}
+	logs := map[string][]LogEntry{"%2": twoCmds}
+	fb := Result{Name: "dotfiles", Provider: "local", Fallback: true}
+	for _, mode := range []string{"refresh", "auto"} {
+		r := shellRun(panes, logs, "%2")
+		r.auto, r.refresh, r.paneOnly = mode == "auto", mode == "refresh", true
+		r.opts["%2"] = PaneOpts{Name: "model name", Key: "/h/other", Input: "old"}
+		f := &fakeDeps{result: fb}
+		r.exec(f.deps())
+		if _, set := f.shell["%2"]; set || len(f.calls) != 1 {
+			t.Errorf("pane %s: fallback replaced a model name: %+v calls %v", mode, f.shell, f.calls)
+		}
+		if want := map[bool]string{true: "%2", false: ""}[mode == "refresh"]; strings.Join(f.check, ",") != want {
+			t.Errorf("pane %s: checked %v", mode, f.check)
+		}
+	}
+	// The window, on a refresh.
+	r := shellRun(panes, logs, "")
+	r.auto, r.refresh, r.nameKey, r.winName, r.lastInput = false, true, "/h/dotfiles", "model window", "old"
+	f := &fakeDeps{result: fb}
+	r.exec(f.deps())
+	if f.window != nil || strings.Join(f.check, ",") != "@1" {
+		t.Errorf("window: %+v checked %v", f.window, f.check)
+	}
+	// A fallback name is replaced by a fallback; --force takes it too.
+	r = shellRun(panes, logs, "%2")
+	r.auto, r.refresh, r.paneOnly = false, true, true
+	r.opts["%2"] = PaneOpts{Name: "old fallback", Fallback: true, Input: "old"}
+	f = &fakeDeps{result: fb}
+	r.exec(f.deps())
+	if f.shell["%2"].Name != "dotfiles" {
+		t.Errorf("fallback over fallback: %+v", f.shell)
+	}
+	r = shellRun(panes, logs, "%2")
+	r.auto, r.force, r.paneOnly = false, true, true
+	r.opts["%2"] = PaneOpts{Name: "model name", Key: "/h/dotfiles", Input: "old"}
+	f = &fakeDeps{result: fb}
+	r.exec(f.deps())
+	if f.shell["%2"].Name != "dotfiles" {
+		t.Errorf("--force: %+v", f.shell)
+	}
+}
+
+// An unchanged refresh marks the item checked and exits ExitNoCall, so
+// the refresh chain goes on to the next due name; a call exits 0.
+func TestRefreshUnchangedChecked(t *testing.T) {
+	panes := []PaneInfo{{ID: "%2", Cmd: "zsh", Path: "/h/dotfiles"}, {ID: "%3", Cmd: "zsh", Path: "/h"}}
+	logs := map[string][]LogEntry{"%2": twoCmds}
+	hash := inputHash(ShellPaneInput(panes, "%2", logs, testFolder))
+	r := shellRun(panes, logs, "%2")
+	r.auto, r.refresh, r.paneOnly = false, true, true
+	r.opts["%2"] = PaneOpts{Name: "old", Key: "/h/dotfiles", Input: hash}
+	f := &fakeDeps{result: Result{Name: "new", Provider: "claude"}}
+	if code := r.exec(f.deps()); code != ExitNoCall || len(f.calls) != 0 || strings.Join(f.check, ",") != "%2" {
+		t.Errorf("unchanged: exit %d calls %v checked %v", code, f.calls, f.check)
+	}
+	r.opts["%2"] = PaneOpts{Name: "old", Key: "/h/dotfiles", Input: "different"}
+	f = &fakeDeps{result: Result{Name: "new", Provider: "claude"}}
+	if code := r.exec(f.deps()); code != 0 || len(f.calls) != 1 || len(f.check) != 0 {
+		t.Errorf("changed: exit %d calls %v checked %v", code, f.calls, f.check)
+	}
+	// Not a refresh: unchanged is still reported, nothing marked.
+	r.refresh, r.auto = false, true
+	r.opts["%2"] = PaneOpts{Name: "old", Key: "/h/dotfiles", Input: hash}
+	f = &fakeDeps{}
+	r.exec(f.deps())
+	if len(f.check) != 0 {
+		t.Errorf("auto run marked checked: %v", f.check)
+	}
+}
+
+// @naming is cleared even when the provider chain panics.
+func TestNamingClearedOnPanic(t *testing.T) {
+	var marks []string
+	mark := func(target string, on bool) { marks = append(marks, fmt.Sprint(target, on)) }
+	func() {
+		defer func() { recover() }()
+		namingChain("%1", Input{}, func(Input) (Result, []Attempt, time.Duration) { panic("boom") }, mark, func() {})
+	}()
+	if strings.Join(marks, ",") != "%1true,%1false" {
+		t.Errorf("marks %v", marks)
 	}
 }

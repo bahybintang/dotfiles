@@ -2,6 +2,7 @@ package app
 
 import (
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -157,27 +158,82 @@ func TestRefreshPick(t *testing.T) {
 	}
 	// The oldest due name: the Claude pane %3 (window @2 has a Claude pane
 	// with a new prompt too, but %3 was named earlier).
-	if got := strings.Join(RefreshPick(snap, byPane, c), " "); got != "--window @2 --claude-pane %3 --pane-only --refresh" {
+	if got := first(RefreshPick(snap, byPane, c)); got != "--window @2 --claude-pane %3 --pane-only --refresh" {
 		t.Errorf("pick %q", got)
 	}
 	snap.Panes[2].NameLocked = true
-	if got := strings.Join(RefreshPick(snap, byPane, c), " "); got != "--window @2 --refresh" {
+	if got := first(RefreshPick(snap, byPane, c)); got != "--window @2 --refresh" {
 		t.Errorf("after lock %q", got)
 	}
 	c.Windows = false
-	if got := RefreshPick(snap, byPane, c); got != nil {
+	if got := RefreshPick(snap, byPane, c); len(got) != 0 {
 		t.Errorf("windows off, shell pane %%2 has only 2 commands: %v", got)
 	}
 	c.Windows, c.Every = true, 0
-	if got := RefreshPick(snap, byPane, c); got != nil {
+	if got := RefreshPick(snap, byPane, c); len(got) != 0 {
 		t.Errorf("refresh off: %v", got)
 	}
 	c.Every = 30 * time.Minute
 	delete(byPane, "%3")
 	snap.Panes[2].NameLocked = false
 	// No Claude now: @2 needs 5 new commands across panes (it has 2), @1 has 6.
-	if got := strings.Join(RefreshPick(snap, byPane, c), " "); got != "--window @1 --refresh" {
+	if got := first(RefreshPick(snap, byPane, c)); got != "--window @1 --refresh" {
 		t.Errorf("shell windows %q", got)
+	}
+}
+
+func first(picks [][]string) string {
+	if len(picks) == 0 {
+		return ""
+	}
+	return strings.Join(picks[0], " ")
+}
+
+// Two due names, the first unchanged: the namer marks it checked
+// (@name_checked), so the next minute picks the second, and the first is
+// due again only an interval later. One minute's chain lists both.
+func TestRefreshPickChecked(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	old := now.Add(-time.Hour).Unix()
+	snap := Snapshot{
+		Windows: []Window{{ID: "@1", NameAt: old - 60}, {ID: "@2", NameAt: old}},
+		Panes:   []Pane{{Window: "@1", ID: "%1"}, {Window: "@2", ID: "%2"}},
+	}
+	c := RefreshCtx{Now: now, Every: 30 * time.Minute, Windows: true, Panes: true,
+		Logs: func(p Pane) []namer.LogEntry {
+			var out []namer.LogEntry
+			for i := 0; i < 6; i++ {
+				out = append(out, namer.LogEntry{Time: old + int64(i) + 1})
+			}
+			return out
+		},
+		PromptAt: func(Pane) time.Time { return time.Time{} },
+	}
+	picks := RefreshPick(snap, nil, c)
+	if len(picks) != 2 || first(picks) != "--window @1 --refresh" || strings.Join(picks[1], " ") != "--window @2 --refresh" {
+		t.Fatalf("minute 1: %v", picks)
+	}
+	// The namer found @1 unchanged and set @name_checked.
+	snap.Windows[0].CheckedAt = now.Unix()
+	c.Now = now.Add(time.Minute)
+	if got := first(RefreshPick(snap, nil, c)); got != "--window @2 --refresh" {
+		t.Errorf("minute 2: %q, want @2", got)
+	}
+	c.Now = now.Add(31 * time.Minute)
+	if got := first(RefreshPick(snap, nil, c)); got != "--window @1 --refresh" {
+		t.Errorf("an interval later: %q, want @1 again", got)
+	}
+}
+
+// The minute's refresh runs the picks as one chain that goes on past a
+// pick only when it made no model call.
+func TestRefreshChainCommand(t *testing.T) {
+	s := &Sidebar{exe: "/x/tmux-sidebar"}
+	got := s.refreshCmd([][]string{{"--window", "@1", "--refresh"}, {"--pane", "%2", "--pane-only", "--refresh"}})
+	want := "'/x/tmux-sidebar' 'name' '--window' '@1' '--refresh' >/dev/null 2>&1; [ $? -eq 3 ] || exit 0; " +
+		"'/x/tmux-sidebar' 'name' '--pane' '%2' '--pane-only' '--refresh' >/dev/null 2>&1 || true"
+	if got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
 	}
 }
 
@@ -188,5 +244,84 @@ func TestMaybeRefreshNeedsBudget(t *testing.T) {
 	s.cfg = settings.Default()
 	if r := s.maybeRefresh(time.Now(), 30*time.Minute, false); r.Model || len(cmds(s).cmds) != 0 {
 		t.Errorf("ran without budget: %+v %v", r, cmds(s).cmds)
+	}
+}
+
+// A hand edit (or another sidebar) reaches this sidebar on the minute
+// tick: the file is reloaded, the changed keys mirrored and applied; a
+// change made here writes only its own key, so a job disabled meanwhile
+// stays disabled.
+func TestSettingsReloadAndPerKeyWrite(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	s := manySidebar(2)
+	defer stop(s)
+	s.cfg, s.cfgStamp = settings.Default(), settings.CurrentStamp()
+	os.MkdirAll(filepath.Dir(settings.Path()), 0o700)
+	os.WriteFile(settings.Path(), []byte("compact = true\n[jobs.toasts]\nenabled = false\n"), 0o600)
+	cmds(s).reset()
+	s.reloadSettings()
+	if !s.cfg.Compact || !s.compact || s.cfg.JobOn(jobs.Toasts) {
+		t.Errorf("not reloaded: %+v compact %v", s.cfg, s.compact)
+	}
+	if !cmds(s).has("set -g @tmux_sidebar_compact 1") || !cmds(s).has("set -g @tmux_sidebar_job_toasts_enabled 0") || cmds(s).has("set -g @tmux_sidebar_width '40'") {
+		t.Errorf("mirrored %v", cmds(s).cmds)
+	}
+	cmds(s).reset()
+	s.reloadSettings() // unchanged file: nothing
+	if len(cmds(s).cmds) != 0 {
+		t.Errorf("unchanged file mirrored %v", cmds(s).cmds)
+	}
+	// This sidebar still believes toasts are on; the file says off.
+	s.cfg.Jobs[jobs.Toasts] = jobs.Conf{On: true}
+	s.cfgStamp = settings.CurrentStamp()
+	s.toggleCompact()
+	b, _ := os.ReadFile(settings.Path())
+	if string(b) != "compact = false\n[jobs.toasts]\nenabled = false\n" {
+		t.Errorf("file:\n%s", b)
+	}
+	if s.cfg.JobOn(jobs.Toasts) {
+		t.Error("toggle brought back the stale job switch")
+	}
+}
+
+// show_branch off: no branch line, the HEAD watcher gets no files, and
+// search still finds the branch; on: the branch line is back.
+func TestShowBranchSetting(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	s := testSidebar(ui.ExpandedWidth)
+	defer stop(s)
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, ".git"), 0o700)
+	os.WriteFile(filepath.Join(dir, ".git", "HEAD"), []byte("ref: refs/heads/feature-x\n"), 0o600)
+	s.snap.Panes[2].Path = dir
+	if len(s.headFiles()) == 0 {
+		t.Fatal("no HEAD file with branches shown")
+	}
+	screen := func() string { return ui.StripANSI(strings.Join(ui.Render(s.view()), "\n")) }
+	if !strings.Contains(screen(), "main") {
+		t.Fatalf("branch not shown by default:\n%s", screen())
+	}
+	if _, err := settings.Set("show_branch", func(c *settings.Settings) { c.ShowBranch = false }); err != nil {
+		t.Fatal(err)
+	}
+	cmds(s).reset()
+	s.reloadSettings()
+	if s.cfg.ShowBranch || !cmds(s).has("set -gu @tmux_sidebar_show_branch") {
+		t.Errorf("not reloaded: %v %v", s.cfg.ShowBranch, cmds(s).cmds)
+	}
+	if got := s.headFiles(); got != nil {
+		t.Errorf("watching %v with branches hidden", got)
+	}
+	if strings.Contains(screen(), ui.BranchMark+" main") {
+		t.Errorf("branch line shown while off:\n%s", screen())
+	}
+	if !s.view().NoBranch {
+		t.Error("view")
+	}
+	if got, _ := settings.Parse("show_branch = false\n"); got.ShowBranch {
+		t.Error("round trip")
+	}
+	if b, _ := os.ReadFile(settings.Path()); string(b) != "show_branch = false\n" {
+		t.Errorf("file %q", b)
 	}
 }

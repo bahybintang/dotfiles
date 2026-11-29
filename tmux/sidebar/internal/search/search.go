@@ -8,9 +8,13 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/fuzzy"
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/namer"
@@ -38,6 +42,9 @@ const (
 	ScrollPane      = 64 << 10
 	ScrollTotal     = 1 << 20
 	lineMax         = 400 // runes kept per line
+	// RecordMax: a transcript record longer than this (a pasted file, a
+	// big tool result) is skipped unread rather than buffered whole.
+	RecordMax = 64 << 10
 )
 
 // Pane is what a pane offers to search besides its name.
@@ -121,28 +128,87 @@ func Clean(s string) string {
 	return fuzzy.MaskBlobs(strings.Join(strings.Fields(namer.Redact(s)), " "))
 }
 
+// cleanCache keeps Clean's result per snippet (source glyph + text): a
+// redraw runs the redaction rules over every visible hit otherwise.
+var cleanCache = struct {
+	sync.Mutex
+	m map[string]string
+}{m: map[string]string{}}
+
+// cleanCacheMax bounds the cache; it starts over when full.
+const cleanCacheMax = 1024
+
+// CleanCached is Clean, cached by source and text.
+func CleanCached(source, text string) string {
+	k := source + "\x00" + text
+	cleanCache.Lock()
+	defer cleanCache.Unlock()
+	if v, ok := cleanCache.m[k]; ok {
+		return v
+	}
+	if len(cleanCache.m) >= cleanCacheMax {
+		clear(cleanCache.m)
+	}
+	v := Clean(text)
+	cleanCache.m[k] = v
+	return v
+}
+
 // Transcript is a Claude transcript's searchable text, read in deltas.
 type Transcript struct {
 	Path  string
+	Pane  string // the pane it belongs to (for a read delivered later)
 	Off   int64
 	Lines []string
 	size  int
 }
 
+// TranscriptRoot is the folder transcripts must be in: Claude Code's
+// projects folder. The path comes from a tmux option any process of the
+// user can set, so nothing outside it is read. Tests replace it.
+var TranscriptRoot = func() string {
+	h, _ := os.UserHomeDir()
+	return filepath.Join(h, ".claude", "projects")
+}
+
+// openTranscript opens path for reading only if it is a regular file
+// under TranscriptRoot, symlinks resolved: never a FIFO or device (opened
+// non-blocking, so a FIFO cannot hang the open), never a link at the end.
+func openTranscript(path string) (*os.File, os.FileInfo, error) {
+	root, err := filepath.EvalSymlinks(TranscriptRoot())
+	if err != nil {
+		return nil, nil, err
+	}
+	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return nil, nil, err
+	}
+	if rel, err := filepath.Rel(root, dir); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, nil, fmt.Errorf("search: %s is outside %s", path, root)
+	}
+	f, err := os.OpenFile(filepath.Join(dir, filepath.Base(path)), os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		f.Close()
+		return nil, nil, fmt.Errorf("search: %s is not a regular file", path)
+	}
+	return f, st, nil
+}
+
 // Update reads what the transcript gained since the last read (a first
 // read: the last TranscriptCold bytes) and keeps the last TranscriptLines
 // lines, at most TranscriptBytes. A file that cannot be read leaves the
-// index as it was; a record it does not know adds nothing.
+// index as it was; a record it does not know adds nothing, nor does one
+// longer than RecordMax.
 func (t *Transcript) Update() {
-	f, err := os.Open(t.Path)
+	f, st, err := openTranscript(t.Path)
 	if err != nil {
 		return
 	}
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() {
-		return
-	}
 	if st.Size() < t.Off {
 		t.Off, t.Lines, t.size = 0, nil, 0 // a new file at the path
 	}
@@ -154,13 +220,25 @@ func (t *Transcript) Update() {
 	if _, err := f.Seek(from, io.SeekStart); err != nil {
 		return
 	}
-	r := bufio.NewReaderSize(f, 64<<10)
-	if skipFirst {
-		r.ReadSlice('\n') // a partial record
-	}
+	r := bufio.NewReaderSize(f, RecordMax)
 	read := from
+	if skipFirst {
+		n, ok := skipRecord(r) // a partial record
+		if !ok {
+			return
+		}
+		read += n
+	}
 	for {
-		l, err := r.ReadBytes('\n')
+		l, err := r.ReadSlice('\n')
+		if err == bufio.ErrBufferFull {
+			n, ok := skipRecord(r)
+			if !ok {
+				break // still being written: from its start next time
+			}
+			read += int64(len(l)) + n
+			continue
+		}
 		if err != nil {
 			break // a record still being written is read next time
 		}
@@ -170,6 +248,24 @@ func (t *Transcript) Update() {
 		}
 	}
 	t.Off = max(read, t.Off)
+}
+
+// skipRecord reads past the rest of a record without keeping it: the
+// bytes skipped, and false when the file ended before its newline.
+func skipRecord(r *bufio.Reader) (int64, bool) {
+	var n int64
+	for {
+		l, err := r.ReadSlice('\n')
+		n += int64(len(l))
+		switch err {
+		case nil:
+			return n, true
+		case bufio.ErrBufferFull:
+			continue
+		default:
+			return n, false
+		}
+	}
 }
 
 func (t *Transcript) add(s string) {

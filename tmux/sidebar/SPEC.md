@@ -48,7 +48,9 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
   connector (small gap); between windows exactly one blank line (slightly
   bigger). **[done]**
 - Item lines: status glyph + name + right-aligned elapsed time; branch line
-  `<U+E0A0 branch>` in teal (fallback `⎇` with `TMUX_SIDEBAR_ASCII=1`);
+  `<U+E0A0 branch>` in teal (fallback `⎇` with `TMUX_SIDEBAR_ASCII=1`),
+  hidden with the "Show git branch" setting off (a non-repo pane's folder
+  line stays; search still matches branch names);
   yellow wait reason ("permission required", "waiting for selection"…); prompt
   preview (user prompt, or `▷ ` last reply), max 2 lines with `…`. **[done]**
 - Status glyphs: running `●` (colour pulses green), waiting `◐` yellow,
@@ -106,14 +108,25 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
   window's panes + folders. **[done]**
 - Panes: Claude panes `claude: <task>`; **shell panes get model names too**
   from that pane's own commands, after the 2nd command and on repo/folder
-  change; a single-pane window gets window + pane name from one call. **[done]**
+  change, at most once a minute per pane (a folder change inside the
+  minute is named by the next command after it); a single-pane window gets
+  window + pane name from one call. **[done]**
+- A fallback never replaces a model's name on an automatic run (trigger or
+  refresh): the result is dropped and the model name kept, `@name_at`
+  untouched. A fallback name is replaced by the next result. `--force`
+  takes whatever comes. **[done]**
 - **Token discipline**: never call the model unless the naming input
   (redacted commands/prompt + folder/repo) hash differs from the one behind
   the current name; applies to every trigger. **[done]**
 - **Refresh**: on the minute tick, an unlocked item is due when it is older
   than the refresh interval (default 30 min) AND has new context (≥ 5 new
   commands, or a new Claude prompt) AND the input hash changed. At most one
-  model call per minute per session. **[done]**
+  model call per minute per session. A refresh that finds the input
+  unchanged (or drops a fallback) records `@name_checked` /
+  `@pane_name_checked`, and the item is not due again for another
+  interval. The minute's due items (oldest first, up to 4) run as one
+  chain that goes on to the next only when a run made no model call (exit
+  status 3), so an unchanged item never uses up the minute. **[done]**
 - Manual: `R`, menu "Re-run auto-name", settings "Refresh all names now";
   still skips the model when unchanged and says so. **[done]**
 - Command log: pure-zsh `preexec` per pane (no spawn per command), commands
@@ -131,8 +144,14 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
   command log 0.6; Claude transcript 0.5 (path stored by the hooks from
   `transcript_path`; extract prompts, assistant text, `ai-title`,
   `last-prompt`; ≤ 200 lines / 32 KB per pane in memory; parse fails
-  closed); scrollback 0.4 (captured only while search is open, depth
-  100/300/1000 default 300, ≤ 64 KB per pane and 1 MB total, freed on close).
+  closed; only a regular file under `~/.claude/projects` (symlinks resolved,
+  opened non-blocking and no-follow), records over 64 KB skipped, the
+  first read done off the event loop); scrollback 0.4 (captured only while
+  search is open, depth 100/300/1000 default 300, clamped to 1000, ≤ 64 KB
+  per pane and 1 MB total, freed on close). All panes are captured when
+  search opens and on `Ctrl-r`; every 2 s after that only panes whose
+  `history_size` or `pane_activity` changed, and nothing while no real
+  client has focus; at most 8 captures per control command.
 - Matching: fzf-v2-style fuzzy scoring for names; for content each query
   word must match within one line (substring or word starts, capped span).
 - UI: tree kept, windows/panes ordered by score, matched characters
@@ -158,7 +177,9 @@ happens and its outcome is shown briefly; words live in a log, not the UI.
   then for 2 s: `✓` green done, `·` dim skipped/unchanged, `⌁` yellow
   fallback used, `✕` red failed (stays until the log is opened).
 - Row: small dim spinner in the status column while that item is being named;
-  name dims. Namer marks it via `@naming 1`.
+  name dims. The namer sets `@naming` to the unix time it started and
+  clears it in a defer; the sidebar ignores and unsets a mark older than
+  20 s (2 × the model timeout), so a killed namer leaves no spinner.
 - Activity log: one line per action, `HH:MM glyph text` ≤ 60 chars, at
   `$TMPDIR/tmux-sidebar-<uid>/activity.log` (0600, append, capped 500 lines,
   redacted); written by the sidebar, the namer and the hooks; picked up via
@@ -177,18 +198,28 @@ enforces the model-call budget. New jobs appear in Settings automatically.
   autosave trigger, stale-Claude check, branch/cwd watcher, desktop banner,
   toasts, activity-log trimming, clock (listed, not disable-able).
 - Settings menu (`⚙` button, `s`): generated job rows plus Compact view,
-  Start collapsed, Width, Show prompt previews, Show elapsed time, Name after
-  N commands, Provider (claude→local / local only), Refresh all names now,
-  Show activity log. `j`/`k`, Enter/Space/click toggle, `h`/`l` cycle, Esc.
+  Start collapsed, Width, Show prompt previews, Show elapsed time, Show git
+  branch (`show_branch`, default on), Name after N commands, Provider
+  (claude→local / local only; a hand-written list shows "custom" and is
+  kept until cycled), Refresh all names now, Show activity log. `j`/`k`,
+  Enter/Space/click toggle, `h`/`l` cycle, Esc.
 - Persisted in `~/.config/tmux-sidebar/config.toml` (own minimal writer,
-  atomic, keeps unknown keys; `[jobs.<id>] enabled/interval`), mirrored to
-  tmux options `@tmux_sidebar_*` for the hooks and namer.
+  atomic and fsynced, written through a symlink, keeps unknown keys;
+  `[jobs.<id>] enabled/interval`), mirrored to tmux options
+  `@tmux_sidebar_*` for the hooks and namer. A change rereads the file and
+  writes only its own key; a key whose value is malformed (an array or
+  string never closed) is not rewritten (`✕` in the activity log). Each
+  minute tick reloads the file when its mtime/size changed, mirrors and
+  applies the keys that changed: another sidebar's change or a hand edit
+  takes effect without a restart.
 
 ## 8. Live updates
 
 - Folder/command changes: control-mode subscription on every pane
   (`refresh-client -B … %* …`), reload within ~1 s. Branch changes: watch each
-  shown repo's HEAD file. No polling, no process per `cd`. **[done]**
+  shown repo's HEAD file (none while branch lines are hidden; a HEAD not
+  there yet is retried on the next update). No polling, no process per
+  `cd`. **[done]**
 
 ## 9. Claude Code hooks
 

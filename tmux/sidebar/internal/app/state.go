@@ -6,8 +6,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/claude"
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/namer"
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/ui"
 )
 
@@ -33,7 +35,10 @@ type Window struct {
 	Locked   bool
 	Name     string
 	NameAt   int64 // @name_at: when a namer last named it (unix seconds)
-	Naming   bool  // @naming: a namer is naming it now
+	// CheckedAt: @name_checked, when a refresh last kept its name.
+	CheckedAt int64
+	Naming    bool  // @naming is set: a namer is naming it now
+	NamingAt  int64 // @naming: when that namer started (unix seconds)
 }
 
 // Pane is one tmux pane of the session.
@@ -56,8 +61,10 @@ type Pane struct {
 	// (@pane_name_fallback), shown with a dim ⌁.
 	NameFallback bool
 	NameAt       int64  // @pane_name_at: when a namer last named it
+	CheckedAt    int64  // @pane_name_checked: when a refresh last kept its name
 	NameLocked   bool   // @pane_name_locked: the user named it
-	Naming       bool   // @naming: a namer is naming it now
+	Naming       bool   // @naming is set: a namer is naming it now
+	NamingAt     int64  // @naming: when that namer started
 	Badge        string // @pane_badge: "done" | "attention" | ""
 	// Claude state the hooks keep in pane options.
 	State     string // @pane_status: running | waiting | idle | error
@@ -92,10 +99,32 @@ type Snapshot struct {
 const (
 	clean        = "s/[[#:cntrl#:]]/ /:"
 	cleanPath    = "#{?#{==:#{s/[[#:cntrl#:]]//:pane_current_path},#{pane_current_path}},#{pane_current_path},}"
-	windowFormat = "#{window_id}\t#{window_index}\t#{window_active}\t#{window_last_flag}\t#{window_width}\t#{window_height}\t#{window_zoomed_flag}\t#{" + clean + "@badge}\t#{@name_fallback}\t#{@name_locked}\t#{" + clean + "window_name}\t#{@name_at}\t#{@naming}\t."
-	paneFormat   = "#{window_id}\t#{pane_id}\t#{pane_active}\t#{" + clean + "@tmux_sidebar_role}\t#{pane_floating_flag}\t#{pane_left}\t#{pane_top}\t#{pane_width}\t#{pane_height}\t#{pane_pid}\t#{pane_dead}\t#{" + clean + "pane_current_command}\t" + cleanPath + "\t#{" + clean + "@pane_name}\t#{" + clean + "@pane_badge}\t#{" + clean + "@pane_status}\t#{@pane_attention}\t#{" + clean + "@pane_wait_reason}\t#{" + clean + "@pane_prompt}\t#{" + clean + "@pane_prompt_source}\t#{" + clean + "@pane_started_at}\t#{@pane_name_fallback}\t#{@pane_name_at}\t#{@pane_name_locked}\t#{@naming}\t."
+	windowFormat = "#{window_id}\t#{window_index}\t#{window_active}\t#{window_last_flag}\t#{window_width}\t#{window_height}\t#{window_zoomed_flag}\t#{" + clean + "@badge}\t#{@name_fallback}\t#{@name_locked}\t#{" + clean + "window_name}\t#{@name_at}\t#{@naming}\t#{@name_checked}\t."
+	paneFormat   = "#{window_id}\t#{pane_id}\t#{pane_active}\t#{" + clean + "@tmux_sidebar_role}\t#{pane_floating_flag}\t#{pane_left}\t#{pane_top}\t#{pane_width}\t#{pane_height}\t#{pane_pid}\t#{pane_dead}\t#{" + clean + "pane_current_command}\t" + cleanPath + "\t#{" + clean + "@pane_name}\t#{" + clean + "@pane_badge}\t#{" + clean + "@pane_status}\t#{@pane_attention}\t#{" + clean + "@pane_wait_reason}\t#{" + clean + "@pane_prompt}\t#{" + clean + "@pane_prompt_source}\t#{" + clean + "@pane_started_at}\t#{@pane_name_fallback}\t#{@pane_name_at}\t#{@pane_name_locked}\t#{@naming}\t#{@pane_name_checked}\t."
 	clientFormat = "#{" + clean + "client_name}\t#{client_control_mode}\t#{" + clean + "client_flags}\t#{window_id}\t."
 )
+
+// ExpireNaming turns off the Naming flag of every window and pane whose
+// @naming mark is older than namer.NamingStale (a namer killed before it
+// cleared it; "1" from an older namer counts as very old) and returns
+// their ids, for the caller to unset.
+func ExpireNaming(s *Snapshot, now time.Time) []string {
+	var ids []string
+	stale := func(at int64) bool { return now.Sub(time.Unix(at, 0)) > namer.NamingStale }
+	for i := range s.Windows {
+		if w := &s.Windows[i]; w.Naming && stale(w.NamingAt) {
+			w.Naming = false
+			ids = append(ids, w.ID)
+		}
+	}
+	for i := range s.Panes {
+		if p := &s.Panes[i]; p.Naming && stale(p.NamingAt) {
+			p.Naming = false
+			ids = append(ids, p.ID)
+		}
+	}
+	return ids
+}
 
 func atoi(s string) int { n, _ := strconv.Atoi(s); return n }
 
@@ -114,18 +143,19 @@ func fields(kind, l string, n int) ([]string, error) {
 func ParseSnapshot(windows, panes, clients []string) (Snapshot, error) {
 	var s Snapshot
 	for _, l := range windows {
-		f, err := fields("window", l, 13)
+		f, err := fields("window", l, 14)
 		if err != nil {
 			return Snapshot{}, err
 		}
 		s.Windows = append(s.Windows, Window{
 			ID: f[0], Index: atoi(f[1]), Active: f[2] == "1", Last: f[3] == "1",
 			Width: atoi(f[4]), Height: atoi(f[5]), Zoomed: f[6] == "1",
-			Badge: f[7], Fallback: f[8] == "1", Locked: f[9] == "1", Name: f[10], NameAt: int64(atoi(f[11])), Naming: f[12] == "1",
+			Badge: f[7], Fallback: f[8] == "1", Locked: f[9] == "1", Name: f[10], NameAt: int64(atoi(f[11])),
+			Naming: f[12] != "", NamingAt: int64(atoi(f[12])), CheckedAt: int64(atoi(f[13])),
 		})
 	}
 	for _, l := range panes {
-		f, err := fields("pane", l, 25)
+		f, err := fields("pane", l, 26)
 		if err != nil {
 			return Snapshot{}, err
 		}
@@ -135,7 +165,8 @@ func ParseSnapshot(windows, panes, clients []string) (Snapshot, error) {
 			Pid: atoi(f[9]), Dead: f[10] == "1", Cmd: f[11], Path: f[12],
 			Name: f[13], Badge: f[14], State: f[15], Attention: f[16] == "1", Reason: f[17],
 			Prompt: f[18], Response: f[19] == "response", Started: int64(atoi(f[20])),
-			NameFallback: f[21] == "1", NameAt: int64(atoi(f[22])), NameLocked: f[23] == "1", Naming: f[24] == "1",
+			NameFallback: f[21] == "1", NameAt: int64(atoi(f[22])), NameLocked: f[23] == "1",
+			Naming: f[24] != "", NamingAt: int64(atoi(f[24])), CheckedAt: int64(atoi(f[25])),
 		})
 	}
 	for _, l := range clients {

@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/settings"
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/tmux"
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/ui"
 )
@@ -39,6 +40,7 @@ func testSidebar(w int) *Sidebar {
 		collapseC: make(chan struct{}, 1), focusC: make(chan struct{}, 1),
 		lastActive: map[string]string{"@1": "%1", "@2": "%2", "@3": "%4"},
 		tm:         &rec{},
+		cfg:        settings.Default(),
 		rows: []ui.Row{
 			{ID: "@1", Index: 1, Name: "dotfiles", Active: true, Status: ui.StatusIdle, Panes: []ui.PaneRow{
 				{ID: "%1", Label: "claude", Branch: "main", Status: ui.StatusIdle, Claude: true, Active: true},

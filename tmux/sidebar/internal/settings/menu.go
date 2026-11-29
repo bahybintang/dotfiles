@@ -37,6 +37,7 @@ func Rows() []Row {
 		{"width", "Width"},
 		{"prompt_previews", "Show prompt previews"},
 		{"elapsed_time", "Show elapsed time"},
+		{"show_branch", "Show git branch"},
 		{"", "Naming"},
 		{"name_after", "Name after N commands"},
 		{"providers", "Naming provider"},
@@ -76,6 +77,13 @@ func onOff(b bool) string {
 // LocalOnly reports whether naming skips the model.
 func (s Settings) LocalOnly() bool { return len(s.Providers) > 0 && s.Providers[0] == "local" }
 
+// CustomProviders reports a provider list the menu cannot show as one of
+// its two choices: shown as "custom", replaced only when cycled.
+func (s Settings) CustomProviders() bool {
+	p := strings.Join(s.Providers, ",")
+	return p != "claude,local" && p != "local"
+}
+
 // Display is a row's value as the menu shows it.
 func (s Settings) Display(key string) string {
 	if id, ok := strings.CutPrefix(key, "job:"); ok {
@@ -96,6 +104,9 @@ func (s Settings) Display(key string) string {
 	case "search_depth":
 		return strconv.Itoa(s.SearchDepth)
 	case "providers":
+		if s.CustomProviders() {
+			return "custom"
+		}
 		if s.LocalOnly() {
 			return "local only"
 		}
@@ -110,6 +121,8 @@ func (s Settings) Display(key string) string {
 		return onOff(s.Previews)
 	case "elapsed_time":
 		return onOff(s.Elapsed)
+	case "show_branch":
+		return onOff(s.ShowBranch)
 	}
 	return ""
 }
@@ -164,7 +177,7 @@ func (s *Settings) Cycle(key string, dir int) {
 	case "search_depth":
 		s.SearchDepth = step(depthSteps, s.SearchDepth, dir)
 	case "providers":
-		if s.LocalOnly() {
+		if s.LocalOnly() || s.CustomProviders() {
 			s.Providers = []string{"claude", "local"}
 		} else {
 			s.Providers = []string{"local"}
@@ -186,6 +199,8 @@ func (s *Settings) Cycle(key string, dir int) {
 		s.Previews = !s.Previews
 	case "elapsed_time":
 		s.Elapsed = !s.Elapsed
+	case "show_branch":
+		s.ShowBranch = !s.ShowBranch
 	}
 }
 

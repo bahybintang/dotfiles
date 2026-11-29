@@ -102,7 +102,8 @@ type Sidebar struct {
 	compact    bool   // @tmux_sidebar_compact: one line per item
 	followWin  string // the active window the list last scrolled to
 
-	cfg           settings.Settings // the settings file, read at start
+	cfg           settings.Settings // the settings file, reloaded when it changes
+	cfgStamp      settings.Stamp    // the file version cfg was read from
 	setOpen       bool              // the settings menu replaces the list
 	setCur        int               // its cursor line
 	settingHover  int               // its line under the pointer, -1 none
@@ -130,6 +131,7 @@ type Sidebar struct {
 
 	// Content search (searchdata.go).
 	sdata       *ui.SearchData
+	capStamp    map[string]string // pane: history_size:pane_activity at its last capture
 	transcripts map[string]*search.Transcript
 	searchT     *time.Ticker
 	lastCapture time.Duration
@@ -165,13 +167,17 @@ type Sidebar struct {
 	flashC    chan struct{}
 	minuteC   chan struct{}
 	resolvedC chan struct{}
-	focusC    chan struct{}
-	paneSubC  chan struct{} // a pane's folder or command changed (debounced)
-	paneSubT  *time.Timer
-	collapseT *time.Timer
-	flashT    *time.Timer
-	spinT     *time.Ticker
-	quit      bool
+	// transcriptC delivers a transcript's first (cold, up to 8 MB) read,
+	// done off the event loop; tLoading: pane -> path being read.
+	transcriptC chan *search.Transcript
+	tLoading    map[string]string
+	focusC      chan struct{}
+	paneSubC    chan struct{} // a pane's folder or command changed (debounced)
+	paneSubT    *time.Timer
+	collapseT   *time.Timer
+	flashT      *time.Timer
+	spinT       *time.Ticker
+	quit        bool
 }
 
 // RunUI is `tmux-sidebar ui <session-id>`.
@@ -181,21 +187,22 @@ func RunUI(args []string) int {
 		return 2
 	}
 	s := &Sidebar{
-		sid:        args[0],
-		self:       os.Getenv("TMUX_PANE"),
-		lastActive: map[string]string{},
-		badges:     map[string]string{},
-		hover:      -1,
-		hoverPane:  -1,
-		dragTo:     -1,
-		collapseC:  make(chan struct{}, 1),
-		flashC:     make(chan struct{}, 1),
-		minuteC:    make(chan struct{}, 1),
-		resolvedC:  make(chan struct{}, 1),
-		focusC:     make(chan struct{}, 1),
-		paneSubC:   make(chan struct{}, 1),
-		dragC:      make(chan struct{}, 1),
-		actC:       make(chan struct{}, 1),
+		sid:         args[0],
+		self:        os.Getenv("TMUX_PANE"),
+		lastActive:  map[string]string{},
+		badges:      map[string]string{},
+		hover:       -1,
+		hoverPane:   -1,
+		dragTo:      -1,
+		collapseC:   make(chan struct{}, 1),
+		flashC:      make(chan struct{}, 1),
+		minuteC:     make(chan struct{}, 1),
+		resolvedC:   make(chan struct{}, 1),
+		transcriptC: make(chan *search.Transcript, 8),
+		focusC:      make(chan struct{}, 1),
+		paneSubC:    make(chan struct{}, 1),
+		dragC:       make(chan struct{}, 1),
+		actC:        make(chan struct{}, 1),
 	}
 	if _, err := tmux.ResolveSocket(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -369,9 +376,9 @@ func (s *Sidebar) run() (code int) {
 			s.onMinute()
 			s.scheduleMinute()
 		case <-searchC:
-			if s.search != nil {
-				s.loadSearch()
-			}
+			s.onSearchTick()
+		case t := <-s.transcriptC:
+			s.onTranscript(t)
 		case <-spinC:
 			s.spin++
 		}
@@ -426,6 +433,7 @@ func (s *Sidebar) init() {
 	s.borderSync = len(out) > 1 && len(out[1]) > 0 && out[1][0] != ""
 	// The settings file is the source of truth: its keys go to the tmux
 	// options the other processes and the next reload read.
+	s.cfgStamp = settings.CurrentStamp()
 	cfg, has := settings.LoadHas()
 	s.cfg = cfg
 	cmds := cfg.TmuxCmds(has)
@@ -492,6 +500,7 @@ func (s *Sidebar) onMinute() {
 	if runtime.GOOS == "linux" {
 		s.reloadClaude() // no pid-exit events there
 	}
+	s.reloadSettings() // the jobs below run on what the file says now
 	if s.reg == nil {
 		s.reg = s.newRegistry()
 	}
@@ -527,13 +536,22 @@ func (s *Sidebar) newRegistry() *jobs.Registry {
 	return r
 }
 
+// headFiles are the HEAD files to watch: none while branch lines are
+// hidden (search reads the branch at reload anyway).
+func (s *Sidebar) headFiles() []string {
+	if !s.cfg.ShowBranch {
+		return nil
+	}
+	return HeadFiles(s.snap)
+}
+
 // applyWatch turns the folder/command subscription and the HEAD watches on
 // or off with their job switch.
 func (s *Sidebar) applyWatch() {
 	if s.cfg.JobOn(jobs.CwdBranchWatch) {
 		s.tm.Run("refresh-client -B " + tmux.Quote(PaneSub+":%*:#{pane_current_path}|#{pane_current_command}"))
 		if s.heads != nil {
-			s.heads.Set(HeadFiles(s.snap))
+			s.heads.Set(s.headFiles())
 		}
 		return
 	}
@@ -688,7 +706,7 @@ func (s *Sidebar) sync() {
 	s.dropVanished()
 	s.followActive()
 	if s.heads != nil && s.cfg.JobOn(jobs.CwdBranchWatch) {
-		s.heads.Set(HeadFiles(s.snap))
+		s.heads.Set(s.headFiles())
 	}
 }
 
@@ -817,8 +835,7 @@ func (s *Sidebar) toggleCompact() {
 	} else {
 		s.tm.Run("set -gu @tmux_sidebar_compact")
 	}
-	s.cfg.Compact = s.compact
-	if err := s.cfg.Save(); err != nil {
+	if err := s.setSetting("compact", func(c *settings.Settings) { c.Compact = s.compact }); err != nil {
 		s.act(namer.GlyphFail, "settings not saved: "+err.Error())
 	} else if s.compact {
 		s.act(namer.GlyphDone, "compact on")
@@ -828,18 +845,59 @@ func (s *Sidebar) toggleCompact() {
 	s.revealCursor()
 }
 
-// saveSettings writes the settings file; a failure is logged, the change
-// still holds for this run.
-func (s *Sidebar) saveSettings() {
-	if err := s.cfg.Save(); err != nil {
+// setSetting changes one setting: the file is read afresh, the change
+// applied to it and only that key written back (settings.Set). s.cfg
+// takes the result, a failure included: the change holds for this run.
+func (s *Sidebar) setSetting(key string, change func(*settings.Settings)) error {
+	s.reloadSettings() // apply what changed meanwhile before this change
+	cfg, err := settings.Set(key, change)
+	s.cfg, s.cfgStamp = cfg, settings.CurrentStamp()
+	if err != nil {
 		logf("settings: %v", err)
+	}
+	return err
+}
+
+// reloadSettings rereads the settings file when it changed (a stat, no
+// read otherwise): another sidebar or a hand edit takes effect without a
+// restart. The keys whose values changed are mirrored into tmux and
+// applied here.
+func (s *Sidebar) reloadSettings() {
+	st := settings.CurrentStamp()
+	if st == s.cfgStamp {
+		return
+	}
+	s.cfgStamp = st
+	old := s.cfg
+	cfg, _ := settings.LoadHas()
+	s.cfg = cfg
+	changed := settings.Changed(old, cfg)
+	if len(changed) == 0 {
+		return
+	}
+	logf("settings: reloaded, changed %v", changed)
+	s.tm.Run(cfg.TmuxCmds(changed)...)
+	for k := range changed {
+		s.applySetting(k)
+	}
+}
+
+// applySetting applies a changed setting (a TmuxCmds key) here.
+func (s *Sidebar) applySetting(key string) {
+	switch key {
+	case "compact":
+		s.compact = s.cfg.Compact
+	case "width":
+		s.expW = ExpandedWidth(strconv.Itoa(s.cfg.Width))
+	case "jobs." + jobs.CwdBranchWatch, "show_branch":
+		s.applyWatch()
 	}
 }
 
 // openSettings shows the settings menu in place of the list.
 func (s *Sidebar) openSettings() {
 	s.enterKbd()
-	s.cfg = settings.Load()                           // another sidebar may have changed it
+	s.reloadSettings()                                // another sidebar may have changed it
 	s.setOpen, s.setCur, s.settingHover = true, 1, -1 // the first row under the heading
 	s.search, s.edit, s.logOpen = nil, nil, false
 }
@@ -860,26 +918,26 @@ func (s *Sidebar) changeSetting(i, dir int) {
 		s.openLog()
 		return
 	}
+	// The change is made to the file as it is now, not to what this
+	// sidebar read earlier.
+	s.reloadSettings()
 	before := s.cfg.Display(key)
-	s.cfg.Cycle(key, dir)
-	after := s.cfg.Display(key)
-	if after == before {
+	var after string
+	err := s.setSetting(key, func(c *settings.Settings) {
+		c.Cycle(key, dir)
+		after = c.Display(key)
+	})
+	if after == before && err == nil {
 		return
 	}
-	if err := s.cfg.Save(); err != nil {
+	if err != nil {
 		s.act(namer.GlyphFail, "settings not saved: "+err.Error())
 	} else {
 		s.act(namer.GlyphDone, strings.TrimSpace(rows[i].Label)+": "+after)
 	}
-	s.tm.Run(s.cfg.TmuxCmds(map[string]bool{settings.MirrorKey(key): true})...)
-	switch key {
-	case "compact":
-		s.compact = s.cfg.Compact
-	case "width":
-		s.expW = ExpandedWidth(strconv.Itoa(s.cfg.Width))
-	case "job:" + jobs.CwdBranchWatch:
-		s.applyWatch()
-	}
+	mk := settings.MirrorKey(key)
+	s.tm.Run(s.cfg.TmuxCmds(map[string]bool{mk: true})...)
+	s.applySetting(mk)
 }
 
 // settingsKey is a key while the settings menu is open; the cursor skips
@@ -1273,6 +1331,19 @@ func (s *Sidebar) killActiveWindow(win string, rolePanes int) {
 }
 
 func (s *Sidebar) buildRows() {
+	if ids := ExpireNaming(&s.snap, time.Now()); len(ids) > 0 {
+		cmds := make([]string, 0, len(ids))
+		for _, id := range ids {
+			scope := "-pu"
+			if strings.HasPrefix(id, "@") {
+				scope = "-wu"
+			}
+			cmds = append(cmds, "set "+scope+" -t "+id+" @naming")
+		}
+		if _, err := s.tm.Run(cmds...); err != nil {
+			logf("naming: %v", err)
+		}
+	}
 	s.byPane = ClaudeByPane(s.snap, s.sessions, claude.Ppid)
 	// The hooks clear "!" on prompt and tool use; this covers a session
 	// that resumes without one (and an older hook binary).
@@ -1345,7 +1416,7 @@ func (s *Sidebar) view() ui.View {
 		DragFrom: -1, DragTo: -1, Flash: s.flash, Pinned: s.pinned, Search: s.search,
 		Collapsed: !s.pinned, HoverButton: s.hoverButton,
 		Scroll: s.scroll, Compact: s.compact, HoverCompact: s.hoverCompact,
-		NoPreviews: !s.cfg.Previews, NoElapsed: !s.cfg.Elapsed, HoverSettings: s.hoverSettings,
+		NoPreviews: !s.cfg.Previews, NoElapsed: !s.cfg.Elapsed, NoBranch: !s.cfg.ShowBranch, HoverSettings: s.hoverSettings,
 		Now: time.Now(),
 	}
 	if s.edit != nil {

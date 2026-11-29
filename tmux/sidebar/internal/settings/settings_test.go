@@ -47,17 +47,24 @@ func TestRoundTrip(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	os.MkdirAll(filepath.Dir(Path()), 0o700)
 	os.WriteFile(Path(), []byte(sample), 0o644)
-	s := Load()
-	s.Width, s.Compact, s.Providers = 52, true, []string{"local"}
-	s.Cycle("every:"+jobs.NameRefresh, 1)
-	s.Cycle("job:"+jobs.LogTrim, 1)
-	if err := s.Save(); err != nil {
-		t.Fatal(err)
+	for _, c := range []struct {
+		key string
+		f   func(*Settings)
+	}{
+		{"width", func(s *Settings) { s.Width = 52 }},
+		{"compact", func(s *Settings) { s.Compact = true }},
+		{"providers", func(s *Settings) { s.Providers = []string{"local"} }},
+		{"every:" + jobs.NameRefresh, func(s *Settings) { s.Cycle("every:"+jobs.NameRefresh, 1) }},
+		{"job:" + jobs.LogTrim, func(s *Settings) { s.Cycle("job:"+jobs.LogTrim, 1) }},
+	} {
+		if _, err := Set(c.key, c.f); err != nil {
+			t.Fatal(c.key, err)
+		}
 	}
 	b, _ := os.ReadFile(Path())
 	text := string(b)
 	for _, want := range []string{"# my sidebar", `custom_thing = "keep me" # a key we do not know`, "[extra]\nwidth = 99", `providers = ["local"]`, "width = 52", "compact = true",
-		"[jobs.toasts]\nenabled = false\nnote = \"mine\"", "[jobs.name_refresh]\nenabled = true\ninterval = \"1h\"", "[jobs.log_trim]\nenabled = false"} {
+		"[jobs.toasts]\nenabled = false\nnote = \"mine\"", "[jobs.name_refresh]\ninterval = \"1h\"", "[jobs.log_trim]\nenabled = false"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %q in:\n%s", want, text)
 		}
@@ -72,10 +79,17 @@ func TestRoundTrip(t *testing.T) {
 	if got.Width != 52 || !got.Compact || got.JobEvery(jobs.NameRefresh) != time.Hour || got.JobOn(jobs.LogTrim) || got.JobOn(jobs.Toasts) {
 		t.Errorf("read back %+v", got)
 	}
-	got.Save()
+	if _, err := Set("width", func(s *Settings) { s.Width = 52 }); err != nil {
+		t.Fatal(err)
+	}
 	b2, _ := os.ReadFile(Path())
 	if string(b2) != text {
-		t.Errorf("second save changed the file:\n%s\n---\n%s", text, b2)
+		t.Errorf("an unchanged value changed the file:\n%s\n---\n%s", text, b2)
+	}
+	// Only the changed key is written: no job tables appear for jobs
+	// nobody changed.
+	if strings.Contains(text, "[jobs.window_naming]") {
+		t.Errorf("unchanged job written:\n%s", text)
 	}
 	if st, _ := os.Stat(Path()); st.Mode().Perm() != 0o600 {
 		t.Errorf("mode %v", st.Mode())
@@ -127,7 +141,10 @@ func TestMenuRows(t *testing.T) {
 		if after == before {
 			t.Errorf("%s: %q unchanged", r.Key, before)
 		}
-		text := UpdateJobs(Update("", s.Values()), s)
+		text, err := SetKey("", r.Key, s)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if got, _ := Parse(text); got.Display(r.Key) != after {
 			t.Errorf("%s: %q read back as %q", r.Key, after, got.Display(r.Key))
 		}
@@ -153,5 +170,124 @@ func TestMenuRows(t *testing.T) {
 	s.Cycle("name_after", 1)
 	if s.NameAfter != 5 {
 		t.Errorf("off-step value %d", s.NameAfter)
+	}
+}
+
+// A malformed value is never rewritten: setting another key leaves the
+// file byte-for-byte as it was except that key; setting the malformed key
+// itself is refused with the file unchanged.
+func TestMalformedPreserved(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	os.MkdirAll(filepath.Dir(Path()), 0o700)
+	orig := "# hand edited\nproviders = [\"claude\",\n  \"local\"\nwidth = 44\ncompact = false\n\n[jobs.toasts]\nenabled = false\n"
+	os.WriteFile(Path(), []byte(orig), 0o600)
+	s := Load()
+	if s.Width != 44 || strings.Join(s.Providers, ",") != "claude,local" {
+		t.Errorf("parse past a broken array: width %d providers %v", s.Width, s.Providers)
+	}
+	if _, err := Set("compact", func(s *Settings) { s.Compact = true }); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(Path())
+	if want := strings.Replace(orig, "compact = false", "compact = true", 1); string(b) != want {
+		t.Errorf("file changed beyond the key:\n%q\nwant\n%q", b, want)
+	}
+	before := string(b)
+	if _, err := Set("providers", func(s *Settings) { s.Providers = []string{"local"} }); err == nil {
+		t.Error("a malformed key was rewritten without an error")
+	}
+	if b, _ := os.ReadFile(Path()); string(b) != before {
+		t.Errorf("refused write changed the file:\n%s", b)
+	}
+	// An unterminated array at the end of the file, and an open string.
+	for _, text := range []string{"width = 30\nproviders = [\"local\",\n", "providers = \"claude\nwidth = 30\n"} {
+		if out, err := Update(text, [][2]string{{"providers", `["local"]`}}); err == nil || out != text {
+			t.Errorf("%q: err %v out %q", text, err, out)
+		}
+	}
+}
+
+// A job disabled in the file (by another sidebar or by hand) stays
+// disabled when this process changes something else.
+func TestDisabledJobStaysDisabled(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	stale := Load() // what a sidebar read at start: toasts on
+	if !stale.JobOn(jobs.Toasts) {
+		t.Fatal("default")
+	}
+	os.MkdirAll(filepath.Dir(Path()), 0o700)
+	os.WriteFile(Path(), []byte("[jobs.toasts]\nenabled = false\n"), 0o600)
+	s, err := Set("compact", func(s *Settings) { s.Compact = true })
+	if err != nil || s.JobOn(jobs.Toasts) || !s.Compact {
+		t.Errorf("returned %+v %v", s, err)
+	}
+	if got := Load(); got.JobOn(jobs.Toasts) || !got.Compact {
+		t.Errorf("file %+v", got)
+	}
+}
+
+// A symlinked config is written through the link: it stays a symlink and
+// the target holds the change.
+func TestSymlinkKept(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	os.MkdirAll(filepath.Dir(Path()), 0o700)
+	target := filepath.Join(dir, "dotfiles-config.toml")
+	os.WriteFile(target, []byte("width = 30\n"), 0o600)
+	if err := os.Symlink(target, Path()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Set("width", func(s *Settings) { s.Width = 60 }); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Lstat(Path()); err != nil || st.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("not a symlink any more: %v %v", st.Mode(), err)
+	}
+	if b, _ := os.ReadFile(target); string(b) != "width = 60\n" {
+		t.Errorf("target %q", b)
+	}
+	if st := CurrentStamp(); st.Size != int64(len("width = 60\n")) {
+		t.Errorf("stamp %+v", st)
+	}
+}
+
+func TestSearchDepthClamp(t *testing.T) {
+	if s, _ := Parse("search_depth = 5000\n"); s.SearchDepth != MaxSearchDepth {
+		t.Errorf("depth %d", s.SearchDepth)
+	}
+}
+
+// A provider list the menu has no name for shows "custom", is never
+// rewritten by another key's change, and is replaced only when cycled.
+func TestCustomProviders(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	os.MkdirAll(filepath.Dir(Path()), 0o700)
+	orig := "providers = [\"ollama\", \"local\"]\n"
+	os.WriteFile(Path(), []byte(orig), 0o600)
+	s := Load()
+	if s.Display("providers") != "custom" {
+		t.Errorf("display %q", s.Display("providers"))
+	}
+	Set("width", func(s *Settings) { s.Width = 32 })
+	if b, _ := os.ReadFile(Path()); !strings.Contains(string(b), orig) {
+		t.Errorf("custom list rewritten:\n%s", b)
+	}
+	s, _ = Set("providers", func(s *Settings) { s.Cycle("providers", 1) })
+	if s.Display("providers") != "claude → local" {
+		t.Errorf("cycled to %q", s.Display("providers"))
+	}
+}
+
+func TestShowBranchRoundTrip(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if !Load().ShowBranch || Load().Display("show_branch") != "on" {
+		t.Error("default on")
+	}
+	s, err := Set("show_branch", func(s *Settings) { s.Cycle("show_branch", 1) })
+	if err != nil || s.ShowBranch || Load().ShowBranch {
+		t.Errorf("off: %v %v", s.ShowBranch, err)
+	}
+	if c := s.TmuxCmds(map[string]bool{"show_branch": true}); len(c) != 1 || c[0] != "set -gu @tmux_sidebar_show_branch" {
+		t.Errorf("mirror %v", c)
 	}
 }

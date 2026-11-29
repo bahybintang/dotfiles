@@ -33,8 +33,14 @@ func New() (*Watcher, error) {
 func (w *Watcher) Set(paths []string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	// A path that was not there (fd -1) counts as absent, so each Set
+	// tries to open it again.
 	have := make(map[string]bool, len(w.fds))
-	for p := range w.fds {
+	for p, fd := range w.fds {
+		if fd < 0 {
+			delete(w.fds, p)
+			continue
+		}
 		have[p] = true
 	}
 	add, remove := Diff(have, paths)

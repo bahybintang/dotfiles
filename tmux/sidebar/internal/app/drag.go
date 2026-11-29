@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/namer"
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/settings"
 )
 
 // Dragging the border between the sidebar and the user's panes resizes
@@ -96,9 +97,8 @@ func (s *Sidebar) onDragSettled() {
 	}
 	w := min(max(s.expW, minWidth), maxWidth)
 	s.expW = w
-	s.cfg.Width = w
 	_, terr := s.tm.Run("set -g @tmux_sidebar_width " + strconv.Itoa(w))
-	if err := s.cfg.Save(); err != nil || terr != nil {
+	if err := s.setSetting("width", func(c *settings.Settings) { c.Width = w }); err != nil || terr != nil {
 		s.act(namer.GlyphFail, "width not saved")
 		return
 	}

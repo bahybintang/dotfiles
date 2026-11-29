@@ -11,9 +11,9 @@ import (
 
 func snapshotLines() (w, p, c []string) {
 	return []string{
-			"@1\t1\t1\t0\t100\t30\t0\t\t\t1\tdotfiles\t\t\t.",
-			"@2\t2\t0\t1\t100\t30\t0\tdone\t1\t\tname with tabs\t\t\t.",
-			"@3\t3\t0\t0\t100\t30\t0\t\t\t\tlogs\t\t\t.",
+			"@1\t1\t1\t0\t100\t30\t0\t\t\t1\tdotfiles\t\t\t\t.",
+			"@2\t2\t0\t1\t100\t30\t0\tdone\t1\t\tname with tabs\t\t\t\t.",
+			"@3\t3\t0\t0\t100\t30\t0\t\t\t\tlogs\t\t\t\t.",
 		},
 		[]string{
 			"@1\t%1\t0\tspacer\t0\t0\t0\t3\t30\t0\t0\tzsh\t/" + noState + "\t.",
@@ -70,7 +70,7 @@ func TestClaudeByPaneVerifiesProcess(t *testing.T) {
 // noState is a pane record's hook-owned fields, all empty: name, badge,
 // status, attention, wait reason, prompt, prompt source, started at,
 // name fallback.
-const noState = "\t\t\t\t\t\t\t\t\t\t\t\t"
+const noState = "\t\t\t\t\t\t\t\t\t\t\t\t\t"
 
 func TestBuildRows(t *testing.T) {
 	s := snapshot()
@@ -135,7 +135,7 @@ func TestPaneStatusPrecedence(t *testing.T) {
 
 func TestPaneStateParsed(t *testing.T) {
 	w, p, c := snapshotLines()
-	p[1] = "@1\t%2\t1\t\t0\t4\t0\t96\t30\t100\t0\tclaude\t/home/u/dotfiles\tclaude: login\tdone\twaiting\t1\tpermission_prompt\tfix the login\tuser\t1800000000\t\t\t\t\t."
+	p[1] = "@1\t%2\t1\t\t0\t4\t0\t96\t30\t100\t0\tclaude\t/home/u/dotfiles\tclaude: login\tdone\twaiting\t1\tpermission_prompt\tfix the login\tuser\t1800000000\t\t\t\t\t\t."
 	s, err := ParseSnapshot(w, p, c)
 	if err != nil {
 		t.Fatal(err)
@@ -225,8 +225,8 @@ func TestMenuBottom(t *testing.T) {
 // A shell pane's @pane_name shows on its row, with the fallback flag.
 func TestShellPaneNameRow(t *testing.T) {
 	w, p, c := snapshotLines()
-	p[3] = "@2\t%3\t0\t\t0\t4\t0\t48\t30\t200\t0\tzsh\t/tmp\ttmp scratch\t\t\t\t\t\t\t\t1\t\t\t1\t."
-	p[4] = "@2\t%4\t1\t\t0\t53\t0\t47\t30\t300\t0\tkubectl\t/home/u\tkubectl checks\t\t\t\t\t\t\t\t\t\t\t\t."
+	p[3] = "@2\t%3\t0\t\t0\t4\t0\t48\t30\t200\t0\tzsh\t/tmp\ttmp scratch\t\t\t\t\t\t\t\t1\t\t\t1\t\t."
+	p[4] = "@2\t%4\t1\t\t0\t53\t0\t47\t30\t300\t0\tkubectl\t/home/u\tkubectl checks\t\t\t\t\t\t\t\t\t\t\t\t\t."
 	s, err := ParseSnapshot(w, p, c)
 	if err != nil {
 		t.Fatal(err)

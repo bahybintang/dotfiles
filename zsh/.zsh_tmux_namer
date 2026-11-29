@@ -45,6 +45,9 @@ _tsn_read_first() {
   _tsn_first=$n
 }
 typeset -g _tsn_root= _tsn_named_root=
+# A pane starts the namer at most once a minute (the first run excepted);
+# a folder change inside the minute is named by the next command after.
+typeset -gi _tsn_cooldown=${TMUX_SIDEBAR_NAMER_COOLDOWN:-60} _tsn_spawned_at=0
 
 # _tsn_root: the git root above $PWD, else $PWD (stat calls only).
 _tsn_chpwd() {
@@ -135,8 +138,9 @@ _tsn_preexec() {
   (( _tsn_ready == 1 )) && { zf_chmod 600 $_tsn_file 2>/dev/null; _tsn_ready=2 }
   (( ++_tsn_count ))
   (( _tsn_count <= 5 )) && _tsn_read_first
-  if (( _tsn_count == _tsn_first )) || [[ _tsn_count -gt _tsn_first && $_tsn_root != $_tsn_named_root ]]; then
-    _tsn_named_root=$_tsn_root
+  if (( _tsn_count == _tsn_first )) ||
+    { [[ _tsn_count -gt _tsn_first && $_tsn_root != $_tsn_named_root ]] && (( EPOCHSECONDS - _tsn_spawned_at >= _tsn_cooldown )) }; then
+    _tsn_named_root=$_tsn_root _tsn_spawned_at=$EPOCHSECONDS
     [[ -x $_tsn_bin ]] && $_tsn_bin name --pane $TMUX_PANE --auto </dev/null &>/dev/null &!
   fi
 }
