@@ -16,9 +16,8 @@ import (
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/ui"
 )
 
+// Pane widths come from ui.CollapsedWidth and ui.ExpandedWidth.
 const (
-	RailWidth     = 3
-	ExpandedWidth = 24
 	collapseAfter = 1500 * time.Millisecond
 	doubleClick   = 400 * time.Millisecond
 	spinEvery     = 120 * time.Millisecond
@@ -28,6 +27,8 @@ const (
 type press struct {
 	hit    ui.Hit
 	button int
+	x, y   int
+	width  int // pane width at the press: the geometry hit was tested in
 }
 
 type menuReq struct{ row, x, y int }
@@ -61,6 +62,7 @@ type Sidebar struct {
 
 	expanded, pinned bool
 	lastMouse        time.Time
+	mouseX, mouseY   int // last pointer cell, to re-hit-test after a resize
 	hover            int
 	hoverPlus        bool
 	pressed          *press
@@ -73,6 +75,8 @@ type Sidebar struct {
 	menuOpen         bool // a menu may be on screen: do not collapse under it
 	menuAt           time.Time
 	spin             int
+	clickSeq         string // last @tmux_sidebar_click seen; "" before the first report
+	clickSeen        bool
 
 	collapseC chan struct{}
 	flashC    chan struct{}
@@ -225,6 +229,7 @@ func (s *Sidebar) run() (code int) {
 			if sig == syscall.SIGWINCH {
 				s.w, s.h = s.term.Size()
 				s.term.Invalidate()
+				s.refreshHover()
 			} else {
 				return 0
 			}
@@ -248,7 +253,7 @@ func (s *Sidebar) run() (code int) {
 		if r := s.menuReq; r != nil {
 			s.menuReq = nil
 			s.render()
-			s.menu(r.row, r.x, r.y)
+			s.menu(r.row, r.x, s.menuLine(r.row, r.y))
 			s.menuOpen, s.menuAt = true, time.Now()
 		}
 		s.render()
@@ -281,6 +286,11 @@ func (s *Sidebar) init() {
 	out, _ := s.ctl.Run(
 		"display -p -t "+s.sid+" '#{session_name}\t#{@tmux_sidebar_pinned}'",
 		"show -gqv @pane_status_fmt",
+		// tmux.conf's MouseDown1Pane bumps this on every click in a user
+		// pane; the change arrives as %subscription-changed (within a
+		// second). It is the only signal for a click on a pane that is
+		// already active.
+		"refresh-client -B "+tmux.Quote(clickSub+"::#{@tmux_sidebar_click}"),
 	)
 	if len(out) > 0 && len(out[0]) > 0 {
 		f := strings.SplitN(out[0][0], "\t", 2)
@@ -358,11 +368,35 @@ func (s *Sidebar) reloadClaude() {
 	s.buildRows()
 }
 
+// clickSub is the control-mode subscription to @tmux_sidebar_click.
+const clickSub = "tmux_sidebar_click"
+
+// outsideClickGrace keeps the overlay open when a click elsewhere is
+// reported while the pointer is (again) over the sidebar.
+const outsideClickGrace = 300 * time.Millisecond
+
 // onEvent reports whether tmux state must be reloaded.
 func (s *Sidebar) onEvent(ev tmux.Event) bool {
 	switch ev.Name {
 	case "output", "extended-output", "begin", "end":
 		return false
+	case "subscription-changed":
+		// %subscription-changed name $s @w idx %p ... : value
+		if len(ev.Args) == 0 || ev.Args[0] != clickSub {
+			return false
+		}
+		v := ""
+		for i, a := range ev.Args {
+			if a == ":" {
+				v = strings.Join(ev.Args[i+1:], " ")
+				break
+			}
+		}
+		return s.onOutsideClick(v)
+	case "session-window-changed":
+		// The sidebar is about to follow into another window: a mouse-up
+		// for a press made in the old one never arrives.
+		s.pressed, s.dragTo = nil, -1
 	case "window-pane-changed":
 		if len(ev.Args) == 2 && ev.Args[1] != s.self {
 			if s.edit != nil {
@@ -376,6 +410,24 @@ func (s *Sidebar) onEvent(ev tmux.Event) bool {
 			}
 		}
 	}
+	return true
+}
+
+// onOutsideClick handles a new @tmux_sidebar_click value: the user
+// clicked a pane that is not the sidebar's, so the overlay collapses. The
+// first report is the value at subscription time, not a click.
+func (s *Sidebar) onOutsideClick(v string) bool {
+	first, prev := !s.clickSeen, s.clickSeq
+	s.clickSeen, s.clickSeq = true, v
+	if first || v == prev {
+		return false
+	}
+	if !s.expanded || s.pinned || s.edit != nil || time.Since(s.lastMouse) < outsideClickGrace {
+		return false
+	}
+	s.expanded = false
+	s.hover, s.hoverPlus = -1, false
+	s.pressed, s.dragTo = nil, -1
 	return true
 }
 
@@ -448,16 +500,18 @@ func (s *Sidebar) reload() bool {
 
 func (s *Sidebar) width() int {
 	if s.expanded || s.pinned {
-		return ExpandedWidth
+		return ui.ExpandedWidth
 	}
-	return RailWidth
+	return ui.CollapsedWidth
 }
 
+// spacerWidth is the tiled pane under the sidebar: rail-wide, or the full
+// overlay width while pinned (the user's panes make room for it).
 func (s *Sidebar) spacerWidth() int {
 	if s.pinned {
-		return ExpandedWidth
+		return ui.ExpandedWidth
 	}
-	return RailWidth
+	return ui.CollapsedWidth
 }
 
 func (s *Sidebar) syncBorder(win string) string {
@@ -535,7 +589,7 @@ func (s *Sidebar) reconcile() bool {
 	}
 	if me.Width != s.width() || me.Height != active.Height {
 		cmds = append(cmds, fmt.Sprintf("resize-pane -t %s -x %d -y %d", s.self, s.width(), active.Height))
-		if s.width() > RailWidth {
+		if s.width() > ui.CollapsedWidth {
 			cmds = append(cmds, "move-pane -P front -t "+s.self)
 		}
 	}
@@ -622,6 +676,8 @@ func (s *Sidebar) createSpacer(win string) {
 // placeholder (now in the old window) is killed. move-pane would tile the
 // pane and resize the user's panes twice.
 func (s *Sidebar) follow(win *Window) {
+	// A press made in the old window gets no mouse-up here.
+	s.pressed, s.dragTo = nil, -1
 	// Zoom survives only with -A (creating, or later killing, a plain
 	// floating pane in a zoomed window unzooms it) and swap-pane -Z.
 	out, err := s.ctl.Run(fmt.Sprintf("new-pane -dIA -B none -x %d -y %d -X 0 -Y 0 -t %s -P -F '#{pane_id}'", s.width(), win.Height, win.ID))
@@ -759,10 +815,21 @@ func (s *Sidebar) view() ui.View {
 			v.Attention++
 		}
 	}
-	if v.Expanded() {
-		v.Clock = time.Now().Format("15:04")
-	}
+	v.Clock = time.Now().Format("15:04") // onMinute redraws
 	return v
+}
+
+// menuLine is the line a row's menu opens under: the row's last line in
+// the geometry the pane is about to have. A right-click on the rail
+// expands it, so the row is no longer on the line that was clicked.
+func (s *Sidebar) menuLine(row, y int) int {
+	v := s.view()
+	v.Width = s.width()
+	g := ui.Layout(v)
+	if row >= 0 && row < len(g.RowY) {
+		return g.RowY[row] + g.RowH - 1
+	}
+	return y
 }
 
 func (s *Sidebar) render() {
@@ -786,11 +853,20 @@ func (s *Sidebar) onCollapseTimer() bool {
 	if s.menuOpen && time.Since(s.menuAt) >= menuGrace {
 		s.menuOpen = false
 	}
+	idle := time.Since(s.lastMouse)
+	if s.pressed != nil && idle >= collapseAfter {
+		// No mouse event for that long while "pressed": the mouse-up went
+		// to another pane (the sidebar moved, or tmux focus changed).
+		s.pressed, s.dragTo = nil, -1
+	}
 	if s.edit != nil || s.pressed != nil || s.menuOpen {
 		s.armCollapse()
 		return false
 	}
-	if time.Since(s.lastMouse) < collapseAfter-50*time.Millisecond {
+	if idle < collapseAfter-50*time.Millisecond {
+		// Mouse activity since this timer was armed: wait out the rest
+		// instead of dropping the timer (that would leave it open).
+		s.armCollapseIn(collapseAfter - idle)
 		return false
 	}
 	s.expanded = false
@@ -798,11 +874,13 @@ func (s *Sidebar) onCollapseTimer() bool {
 	return true
 }
 
-func (s *Sidebar) armCollapse() {
+func (s *Sidebar) armCollapse() { s.armCollapseIn(collapseAfter) }
+
+func (s *Sidebar) armCollapseIn(d time.Duration) {
 	if s.collapseT != nil {
 		s.collapseT.Stop()
 	}
-	s.collapseT = time.AfterFunc(collapseAfter, func() { signal1(s.collapseC) })
+	s.collapseT = time.AfterFunc(d, func() { signal1(s.collapseC) })
 }
 
 func (s *Sidebar) rowIndex(win string) int {

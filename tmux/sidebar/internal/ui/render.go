@@ -6,6 +6,14 @@ import (
 	"strconv"
 )
 
+// Sidebar widths in terminal cells: the collapsed rail (and its tiled
+// spacer), and the hover overlay (and the spacer while pinned). The app
+// sizes panes with these; Render picks its layout from the width it gets.
+const (
+	CollapsedWidth = 16
+	ExpandedWidth  = 32
+)
+
 // Dot is a window's status indicator.
 type Dot int
 
@@ -42,7 +50,7 @@ type View struct {
 	Session       string
 	Stale         int
 	Attention     int
-	Clock         string // "15:04"; expanded only
+	Clock         string // "15:04"; dropped first when the footer is short of room
 	Spin          int    // spinner frame
 	Hover         int    // row under the mouse, -1 none
 	HoverPlus     bool
@@ -53,58 +61,35 @@ type View struct {
 	Pinned        bool
 }
 
-// Expanded reports whether the frame is the wide view.
-func (v View) Expanded() bool { return v.Width >= 12 }
+// Expanded reports whether the frame is the wide view (two lines per row
+// when they fit). Anything nearer ExpandedWidth than CollapsedWidth is.
+func (v View) Expanded() bool { return v.Width >= (CollapsedWidth+ExpandedWidth)/2 }
 
 // Geometry is where things are on screen.
 type Geometry struct {
 	RowY    []int // first line of each visible row
-	RowH    int
-	PlusY   int // -1 when there is no room
+	RowH    int   // lines per row: 1 collapsed or crowded, 2 expanded
+	PlusY   int   // -1 when there is no room
 	FooterY int
 }
 
-const topPad = 1
+const (
+	topPad      = 1
+	footerLines = 2 // separator + session line
+	prefixW     = 5 // " 1 ● ": number (2), space, dot, space
+)
 
-func (v View) footerLines() int {
-	if v.Expanded() {
-		return 2
-	}
-	n := 2 // separator + session initial
-	if v.Stale > 0 {
-		n++
-	}
-	if v.Attention > 0 {
-		n++
-	}
-	return n
-}
-
-// Layout computes the geometry. Rows keep the same lines whether collapsed
-// or expanded, so hovering does not move the row under the pointer.
+// Layout computes the geometry. Collapsed, every row is one line;
+// expanded, two (name, then folder/branch or the rest of the name), unless
+// the rows would not fit, in which case one. Rows that still do not fit
+// are cut.
 func Layout(v View) Geometry {
-	g := Geometry{PlusY: -1}
-	// Collapsed and expanded footers differ in height; use the taller so the
-	// row area is identical in both.
-	fl := 4
-	if v.Stale == 0 {
-		fl--
-	}
-	if v.Attention == 0 {
-		fl--
-	}
-	if fl < 2 {
-		fl = 2
-	}
-	g.FooterY = v.Height - fl
-	if g.FooterY < 0 {
-		g.FooterY = 0
-	}
+	g := Geometry{PlusY: -1, RowH: 1}
+	g.FooterY = max(0, v.Height-footerLines)
 	avail := g.FooterY - topPad - 1 // one line for "+"
 	n := len(v.Rows)
-	g.RowH = 2
-	if n*2 > avail {
-		g.RowH = 1
+	if v.Expanded() && n*2 <= avail {
+		g.RowH = 2
 	}
 	y := topPad
 	for i := 0; i < n; i++ {
@@ -135,7 +120,8 @@ type Hit struct {
 	Row  int
 }
 
-// HitTest maps a cell (0-based) to a row or the "+" line.
+// HitTest maps a cell (0-based) to a row or the "+" line, in the geometry
+// of v (so in the layout the pointer is over: collapsed or expanded).
 func HitTest(v View, x, y int) Hit {
 	g := Layout(v)
 	for i, ry := range g.RowY {
@@ -206,16 +192,14 @@ func Render(v View) []string {
 	}
 	for i, y := range g.RowY {
 		r := v.Rows[i]
-		var l1, l2 string
-		if v.Expanded() {
-			l1, l2 = v.rowExpanded(i, r, bg, w)
-			l1, l2 = wrap(l1), wrap(l2)
-		} else {
-			l1, l2 = v.rowCollapsed(i, r, bg)
+		if !v.Expanded() {
+			out[y] = v.rowCollapsed(i, r, bg, w)
+			continue
 		}
-		out[y] = l1
+		l1, l2 := v.rowExpanded(i, r, bg, w, g.RowH == 2)
+		out[y] = wrap(l1)
 		if g.RowH == 2 && y+1 < len(out) {
-			out[y+1] = l2
+			out[y+1] = wrap(l2)
 		}
 	}
 	if g.PlusY >= 0 {
@@ -223,14 +207,15 @@ func Render(v View) []string {
 		if v.HoverPlus {
 			fg = Green
 		}
+		label := " new"
 		if v.Expanded() {
-			out[g.PlusY] = wrap(line(w, bg,
-				seg{"    ", style{}},
-				seg{"+", style{fg: fg, bold: true}},
-				seg{"  new window", style{fg: fg}}))
-		} else {
-			out[g.PlusY] = line(w, bg, seg{padLeft("+", w/2+1), style{fg: fg, bold: true}})
+			label = " new window"
 		}
+		// "+" sits in the dot column.
+		out[g.PlusY] = wrap(line(w, bg,
+			seg{"   ", style{}},
+			seg{"+", style{fg: fg, bold: true}},
+			seg{label, style{fg: fg}}))
 	}
 	v.footer(out, w, bg, wrap)
 	return out
@@ -248,46 +233,123 @@ func (v View) rowBg(i int, r Row, base string) string {
 	return base
 }
 
-func (v View) rowExpanded(i int, r Row, base string, w int) (string, string) {
-	bg := v.rowBg(i, r, base)
-	bar := seg{" ", style{}}
-	if r.Active {
-		bar = seg{"▌", style{fg: Mauve}}
-	}
-	numSt := style{fg: Overlay1}
-	nameSt := style{fg: Subtext1}
-	if r.Active {
-		numSt = style{fg: Mauve, bold: true}
-		nameSt = style{fg: Text, bold: true}
-	} else if r.Dot == DotNeedsYou || r.Badge != "" {
-		nameSt = style{fg: Text}
+func (v View) rowStyles(i int, r Row) (num, name style) {
+	num, name = style{fg: Overlay1}, style{fg: Subtext1}
+	switch {
+	case r.Active:
+		num, name = style{fg: Mauve, bold: true}, style{fg: Text, bold: true}
+	case r.Dot == DotNeedsYou || r.Badge != "":
+		name = style{fg: Text}
+	case i == v.Hover:
+		num = style{fg: Text}
 	}
 	if v.DragFrom == i {
-		nameSt = style{fg: Overlay0}
+		name = style{fg: Overlay0}
+	}
+	return num, name
+}
+
+// bar is the active row's mauve edge in column 0, or a blank.
+func bar(active bool) seg {
+	if active {
+		return seg{"▌", style{fg: Mauve}}
+	}
+	return seg{" ", style{}}
+}
+
+// prefix is the first prefixW cells of a row: the window number
+// right-aligned in two cells, the status dot and the spaces around it. A
+// one-digit number leaves column 0 free for the active row's bar.
+func (v View) prefix(r Row, num style) []seg {
+	n := strconv.Itoa(r.Index)
+	var segs []seg
+	if Width(n) < 2 {
+		segs = append(segs, bar(r.Active), seg{n, num})
+	} else {
+		segs = append(segs, seg{padLeft(n, 2), num})
 	}
 	dot, dotFg := dotGlyph(r, v.Spin)
-	badge, badgeFg := badgeGlyph(r.Badge)
-	nameW := w - 7 - 2
-	segs := []seg{bar, {" ", style{}}, {padLeft(strconv.Itoa(r.Index), 2), numSt}, {" ", style{}}, {dot, style{fg: dotFg, bold: r.Dot == DotNeedsYou}}, {" ", style{}}}
+	return append(segs,
+		seg{" ", style{}},
+		seg{dot, style{fg: dotFg, bold: r.Dot == DotNeedsYou}},
+		seg{" ", style{}})
+}
+
+// rowCollapsed is ` N ● name…  B`: one mark in the last column, attention
+// over done over the fallback-name marker.
+func (v View) rowCollapsed(i int, r Row, base string, w int) string {
+	bg := v.rowBg(i, r, base)
+	num, name := v.rowStyles(i, r)
+	segs := v.prefix(r, num)
 	if v.Edit != nil && v.Edit.Row == i {
-		segs = append(segs, editSegs(v.Edit, nameW+1)...)
-	} else {
-		name := sanitize(r.Name)
-		if r.Fallback {
-			name = Truncate(name, nameW-2)
-			segs = append(segs, seg{name, nameSt}, seg{pad(" ⌁", nameW-Width(name)), style{fg: Surface2}})
-		} else {
-			segs = append(segs, seg{pad(name, nameW), nameSt})
+		return line(w, bg, append(segs, editSegs(v.Edit, w-prefixW)...)...)
+	}
+	mark, markFg := badgeGlyph(r.Badge)
+	if mark == "" && r.Fallback {
+		mark, markFg = "⌁", Surface2
+	}
+	nameW := max(0, w-prefixW-2)
+	segs = append(segs,
+		seg{pad(sanitize(r.Name), nameW), name},
+		seg{" ", style{}},
+		seg{pad(mark, 1), style{fg: markFg, bold: mark != "⌁"}})
+	return line(w, bg, segs...)
+}
+
+// marks are the right-aligned glyphs of an expanded row: the dim
+// fallback-name marker and the badge, both when both apply.
+func marks(r Row) ([]seg, int) {
+	var segs []seg
+	n := 0
+	if r.Fallback {
+		segs = append(segs, seg{"⌁", style{fg: Surface2}})
+		n++
+	}
+	if g, fg := badgeGlyph(r.Badge); g != "" {
+		if n > 0 {
+			segs = append(segs, seg{" ", style{}})
+			n++
 		}
-		segs = append(segs, seg{pad(badge, 1), style{fg: badgeFg, bold: true}}, seg{" ", style{}})
+		segs = append(segs, seg{g, style{fg: fg, bold: true}})
+		n += Width(g)
 	}
-	l1 := line(w, bg, segs...)
-	bar2 := seg{" ", style{}}
-	if r.Active {
-		bar2 = seg{"▌", style{fg: Mauve}}
+	return segs, n
+}
+
+// rowExpanded is ` N ● name     B` over the dim folder/branch. A name too
+// long for the first line wraps onto the second at a word boundary
+// (replacing folder/branch) and is cut with … only past that. With one
+// line per row (two != true) the name is cut on the first.
+func (v View) rowExpanded(i int, r Row, base string, w int, two bool) (string, string) {
+	bg := v.rowBg(i, r, base)
+	num, nameSt := v.rowStyles(i, r)
+	segs := v.prefix(r, num)
+	// Second line: the bar, then text under the name.
+	l2 := []seg{bar(r.Active), {"    ", style{}}}
+	restW := max(0, w-prefixW-1)
+	detail := seg{Truncate(sanitize(r.Detail), restW), style{fg: Overlay0}}
+	if v.Edit != nil && v.Edit.Row == i {
+		segs = append(segs, editSegs(v.Edit, restW)...)
+		return line(w, bg, segs...), line(w, bg, append(l2, detail)...)
 	}
-	l2 := line(w, bg, bar2, seg{"      ", style{}}, seg{Truncate(sanitize(r.Detail), w-8), style{fg: Overlay0}})
-	return l1, l2
+	mk, mkW := marks(r)
+	nameW := max(0, w-prefixW-1-max(mkW, 1))
+	name := sanitize(r.Name)
+	first, rest := name, ""
+	if two {
+		first, rest = WrapName(name, nameW, restW)
+	}
+	segs = append(segs, seg{pad(first, nameW), nameSt}, seg{" ", style{}})
+	if mkW == 0 {
+		segs = append(segs, seg{" ", style{}})
+	}
+	segs = append(segs, mk...)
+	if rest != "" {
+		l2 = append(l2, seg{rest, nameSt})
+	} else {
+		l2 = append(l2, detail)
+	}
+	return line(w, bg, segs...), line(w, bg, l2...)
 }
 
 func border(bg string) string {
@@ -295,6 +357,9 @@ func border(bg string) string {
 }
 
 func editSegs(e *Edit, w int) []seg {
+	if w <= 0 {
+		return nil
+	}
 	text := e.Text
 	// Scroll so the cursor stays visible.
 	start := 0
@@ -317,87 +382,73 @@ func editSegs(e *Edit, w int) []seg {
 	return segs
 }
 
-func (v View) rowCollapsed(i int, r Row, base string) (string, string) {
-	bg := v.rowBg(i, r, base)
-	numSt := style{fg: Overlay1}
-	if r.Active {
-		bg = Mauve
-		numSt = style{fg: Crust, bold: true}
-	} else if i == v.Hover {
-		numSt = style{fg: Text}
-	}
-	g, fg := badgeGlyph(r.Badge)
-	if g == "" {
-		g, fg = dotGlyph(r, v.Spin)
-	}
-	if r.Active {
-		fg = Crust
-	}
-	numW := v.Width - 1
-	l1 := line(v.Width, bg, seg{g, style{fg: fg, bold: true}}, seg{padLeft(strconv.Itoa(r.Index), numW), numSt})
-	// The second line is free on the rail: the dim fallback-name marker
-	// goes there, right-aligned under the number.
-	l2 := line(v.Width, bg)
-	if r.Fallback && v.Width >= 1 {
-		mfg := Surface2
-		if r.Active {
-			mfg = Crust
-		}
-		l2 = line(v.Width, bg, seg{padLeft("⌁", v.Width), style{fg: mfg}})
-	}
-	return l1, l2
-}
-
+// footer draws a separator and ` session  ⚠ N  ! N  HH:MM` on the last two
+// lines, in both widths. When that does not fit, the gaps narrow, then the
+// clock goes, then the session name is shortened.
 func (v View) footer(out []string, w int, bg string, wrap func(string) string) {
 	h := len(out)
-	if v.Expanded() {
-		sep := line(w, bg, seg{" " + repeat("─", w-2) + " ", style{fg: Surface0}})
-		var right []seg
-		rw := 0
-		if v.Stale > 0 {
-			t := "⚠ " + strconv.Itoa(v.Stale) + " "
-			right = append(right, seg{t, style{fg: Red, bold: true}})
-			rw += Width(t)
-		}
-		if v.Attention > 0 {
-			t := "! " + strconv.Itoa(v.Attention) + " "
-			right = append(right, seg{t, style{fg: Peach, bold: true}})
-			rw += Width(t)
-		}
-		if v.Clock != "" {
-			right = append(right, seg{v.Clock + " ", style{fg: Overlay1}})
-			rw += Width(v.Clock) + 1
-		}
-		info := append([]seg{{" ", style{}}, {pad(sanitize(v.Session), max(1, w-rw-1)), style{fg: Mauve, bold: true}}}, right...)
-		if h >= 2 {
-			out[h-2] = wrap(sep)
-		}
-		out[h-1] = wrap(line(w, bg, info...))
-		return
+	if h >= 2 {
+		out[h-2] = wrap(line(w, bg, seg{" " + repeat("─", w-2) + " ", style{fg: Surface0}}))
 	}
-	lines := []string{line(v.Width, bg, seg{repeat("─", v.Width), style{fg: Surface0}})}
+	out[h-1] = wrap(line(w, bg, v.footerInfo(w)...))
+}
+
+func (v View) footerInfo(w int) []seg {
+	sess := sanitize(v.Session)
+	var items []seg
 	if v.Stale > 0 {
-		lines = append(lines, line(v.Width, bg, seg{padLeft("⚠", v.Width/2+1), style{fg: Red, bold: true}}))
+		items = append(items, seg{"⚠ " + strconv.Itoa(v.Stale), style{fg: Red, bold: true}})
 	}
 	if v.Attention > 0 {
-		n := strconv.Itoa(v.Attention)
-		if v.Attention > 9 {
-			n = "+"
+		items = append(items, seg{"! " + strconv.Itoa(v.Attention), style{fg: Peach, bold: true}})
+	}
+	if v.Clock != "" {
+		items = append(items, seg{v.Clock, style{fg: Overlay1}})
+	}
+	// right is the items with their gaps; rw its width, gap included
+	// between the session and the first item.
+	compose := func(items []seg, gap string) ([]seg, int) {
+		var right []seg
+		rw := 0
+		for _, it := range items {
+			right = append(right, seg{gap, style{}}, it)
+			rw += len(gap) + Width(it.text)
 		}
-		lines = append(lines, line(v.Width, bg, seg{padLeft("!"+n, v.Width-1), style{fg: Peach, bold: true}}))
+		return right, rw
 	}
-	initial := ""
-	for _, r := range sanitize(v.Session) {
-		initial = string(r)
-		break
+	try := [][]seg{items}
+	if v.Clock != "" {
+		try = append(try, items[:len(items)-1])
 	}
-	lines = append(lines, line(v.Width, bg, seg{padLeft(initial, v.Width/2+1), style{fg: Mauve, bold: true}}))
-	start := h - len(lines)
-	for i, l := range lines {
-		if start+i >= 0 {
-			out[start+i] = l
+	var right []seg
+	rw := 0
+	fits := false
+	for _, its := range try {
+		for _, gap := range []string{"  ", " "} {
+			right, rw = compose(its, gap)
+			if 1+Width(sess)+rw+1 <= w {
+				fits = true
+				break
+			}
+		}
+		if fits {
+			break
 		}
 	}
+	sessW := w - 2 - rw
+	name := pad(sess, max(0, sessW))
+	if sessW == 1 && Width(sess) > 1 {
+		// One cell: the initial reads better than a lone "…".
+		for _, r := range sess {
+			if RuneWidth(r) == 1 {
+				name = string(r)
+			}
+			break
+		}
+	}
+	segs := []seg{{" ", style{}}, {name, style{fg: Mauve, bold: true}}}
+	segs = append(segs, right...)
+	return append(segs, seg{" ", style{}})
 }
 
 func repeat(s string, n int) string {

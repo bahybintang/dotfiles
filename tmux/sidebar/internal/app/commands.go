@@ -12,6 +12,7 @@ import (
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/ipc"
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/resurrect"
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/tmux"
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/ui"
 )
 
 func serverKey() string { return ipc.ServerKey(tmux.SocketPath()) }
@@ -133,7 +134,7 @@ func Start(args []string) int {
 			return 1
 		}
 		cmd := tmux.ShellQuote(exe) + " ui " + tmux.ShellQuote(sid)
-		id, err := tmux.Run("new-pane", "-d", "-B", "none", "-x", strconv.Itoa(RailWidth), "-y", "100%", "-X", "0", "-Y", "0",
+		id, err := tmux.Run("new-pane", "-d", "-B", "none", "-x", strconv.Itoa(ui.CollapsedWidth), "-y", "100%", "-X", "0", "-Y", "0",
 			"-t", sid, "-P", "-F", "#{pane_id}", cmd)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "tmux-sidebar:", err)

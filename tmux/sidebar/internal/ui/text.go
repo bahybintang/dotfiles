@@ -22,7 +22,9 @@ func RuneWidth(r rune) int {
 		r >= 0xff00 && r <= 0xff60,
 		r >= 0xffe0 && r <= 0xffe6,
 		r >= 0x1f300 && r <= 0x1f64f,
+		r >= 0x1f680 && r <= 0x1f6ff,
 		r >= 0x1f900 && r <= 0x1f9ff,
+		r >= 0x1fa70 && r <= 0x1faff,
 		r >= 0x20000 && r <= 0x3fffd:
 		return 2
 	}
@@ -58,6 +60,33 @@ func Truncate(s string, w int) string {
 	}
 	b.WriteRune('…')
 	return b.String()
+}
+
+// WrapName splits s over two lines of w1 and w2 cells. It breaks at the
+// last space that keeps the first line within w1; a first word longer than
+// w1 is broken at the cell limit (a wide character that would straddle it
+// moves down). The second line is cut with "…" when the rest is longer
+// than w2. rest is "" when s fits on the first line.
+func WrapName(s string, w1, w2 int) (first, rest string) {
+	if Width(s) <= w1 {
+		return s, ""
+	}
+	rs := []rune(s)
+	cut, n := 0, 0
+	for cut < len(rs) && n+RuneWidth(rs[cut]) <= w1 {
+		n += RuneWidth(rs[cut])
+		cut++
+	}
+	brk, skip := cut, 0
+	for i := cut; i > 0; i-- {
+		if i < len(rs) && rs[i] == ' ' && strings.TrimSpace(string(rs[:i])) != "" {
+			brk, skip = i, 1
+			break
+		}
+	}
+	first = strings.TrimRight(string(rs[:brk]), " ")
+	rest = strings.TrimLeft(string(rs[brk+skip:]), " ")
+	return first, Truncate(rest, w2)
 }
 
 // sanitize drops control characters so a window name cannot inject escapes.

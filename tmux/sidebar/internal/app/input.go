@@ -17,6 +17,7 @@ func (s *Sidebar) onInput(in ui.Input) bool {
 	}
 	m := *in.Mouse
 	s.lastMouse = time.Now()
+	s.mouseX, s.mouseY = m.X, m.Y
 	s.menuOpen = false
 	dirty := false
 	if !s.expanded {
@@ -26,17 +27,11 @@ func (s *Sidebar) onInput(in ui.Input) bool {
 	if !s.pinned {
 		s.armCollapse()
 	}
-	// Hit-test against the expanded geometry: rows sit on the same lines
-	// either way, and the pane may not have been resized yet.
-	v := s.view()
-	hit := ui.HitTest(v, m.X, m.Y)
-	s.hover, s.hoverPlus = -1, false
-	switch hit.Kind {
-	case ui.HitRow:
-		s.hover = hit.Row
-	case ui.HitPlus:
-		s.hoverPlus = true
-	}
+	// Hit-test in the geometry on screen: the pane's current width. Rows
+	// move when the rail expands (one line per row becomes two), and the
+	// resize lands after this event.
+	hit := ui.HitTest(s.view(), m.X, m.Y)
+	s.setHover(hit)
 	if m.Wheel != 0 {
 		return dirty
 	}
@@ -49,7 +44,7 @@ func (s *Sidebar) onInput(in ui.Input) bool {
 	case m.Press:
 		switch m.Button {
 		case ui.ButtonLeft:
-			s.pressed = &press{hit: hit, button: m.Button}
+			s.pressed = &press{hit: hit, button: m.Button, x: m.X, y: m.Y, width: s.w}
 			s.dragTo = -1
 		case ui.ButtonMiddle:
 			if hit.Kind == ui.HitRow {
@@ -73,6 +68,7 @@ func (s *Sidebar) onInput(in ui.Input) bool {
 		if p == nil || p.button != ui.ButtonLeft || m.Button != ui.ButtonLeft {
 			return dirty
 		}
+		hit, dragTo = releaseTarget(p, m, hit, dragTo, s.w)
 		switch {
 		case p.hit.Kind == ui.HitRow && dragTo >= 0 && dragTo != p.hit.Row && hit.Kind == ui.HitRow:
 			s.reorder(p.hit.Row, dragTo)
@@ -91,6 +87,37 @@ func (s *Sidebar) onInput(in ui.Input) bool {
 		s.restoreFocus()
 		return true
 	}
+}
+
+func (s *Sidebar) setHover(hit ui.Hit) {
+	s.hover, s.hoverPlus = -1, false
+	switch hit.Kind {
+	case ui.HitRow:
+		s.hover = hit.Row
+	case ui.HitPlus:
+		s.hoverPlus = true
+	}
+}
+
+// refreshHover re-hit-tests the last pointer position after a resize: the
+// rows have moved under a pointer that has not. Only while the pointer is
+// still over the sidebar (expanded, recent motion).
+func (s *Sidebar) refreshHover() {
+	if !s.expanded || time.Since(s.lastMouse) >= collapseAfter {
+		return
+	}
+	s.setHover(ui.HitTest(s.view(), s.mouseX, s.mouseY))
+}
+
+// releaseTarget fixes up a left release when the pane changed width since
+// the press (the rail expanded under a quick click): the rows moved, so a
+// release on the very cell of the press is a click on the pressed target,
+// not a drag to whatever row is there now.
+func releaseTarget(p *press, m ui.Mouse, hit ui.Hit, dragTo, width int) (ui.Hit, int) {
+	if p.width != width && m.X == p.x && m.Y == p.y {
+		return p.hit, -1
+	}
+	return hit, dragTo
 }
 
 // restoreFocus hands keyboard focus back to the user's pane: tmux's default
