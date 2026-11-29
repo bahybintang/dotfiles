@@ -191,3 +191,17 @@ func TestWithoutToasts(t *testing.T) {
 		t.Errorf("%v", rest)
 	}
 }
+
+// Relayed agent and cross-session messages are not the user's prompt.
+func TestInjectedRelayedMessages(t *testing.T) {
+	for _, p := range []string{`<agent-message from="a1">done</agent-message>`, "  <cross-session-message from=\"x\">hi", "<system-reminder>x", "<task-notification>y"} {
+		if !injected(p) {
+			t.Errorf("injected(%q) = false", p)
+		}
+	}
+	for _, p := range []string{"fix the <agent-message> parser", "add a search line"} {
+		if injected(p) {
+			t.Errorf("injected(%q) = true", p)
+		}
+	}
+}

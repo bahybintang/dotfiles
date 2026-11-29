@@ -273,7 +273,14 @@ func NoticeBody(st State, in Input) string {
 // starts with the tag: a user may paste one into a real prompt.
 func injected(p string) bool {
 	p = strings.TrimSpace(p)
-	return strings.HasPrefix(p, "<system-reminder>") || strings.HasPrefix(p, "<task-notification>")
+	// Messages Claude Code injects as prompts: harness reminders, background
+	// task notices, and messages relayed from subagents or other sessions.
+	for _, tag := range []string{"<system-reminder>", "<task-notification>", "<agent-message", "<cross-session-message"} {
+		if strings.HasPrefix(p, tag) {
+			return true
+		}
+	}
+	return false
 }
 
 // Pane options the hooks own; SessionEnd removes them all.
