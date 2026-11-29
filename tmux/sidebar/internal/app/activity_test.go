@@ -107,7 +107,7 @@ func TestActivityFooterAndLog(t *testing.T) {
 
 // R names the cursor's row now; a locked (hand-made) name is kept: no
 // unlock, no call, "· locked, kept", and the hints lead with U. U
-// unlocks, then names.
+// unlocks and clears the input hash, then names.
 func TestRenameNow(t *testing.T) {
 	s := testSidebar(ui.ExpandedWidth)
 	defer stop(s)
@@ -133,8 +133,10 @@ func TestRenameNow(t *testing.T) {
 	cmds(s).reset()
 	s.onKey(ui.Key{Rune: 'U'})
 	c = strings.Join(cmds(s).cmds, "\n")
-	if !strings.Contains(c, "set -pu -t %3 @pane_name_locked") || strings.Contains(c, "@pane_name_input") ||
-		!hasArgs(c, "@pane_name_locked", "name", "--pane", "%3", "--pane-only", "--force") {
+	// U also forgets the input hash behind the hand-made name: the next
+	// naming calls the model once even with nothing new.
+	if !strings.Contains(c, "set -pu -t %3 @pane_name_locked") || !strings.Contains(c, "set -pu -t %3 @pane_name_input") ||
+		!hasArgs(c, "@pane_name_input", "name", "--pane", "%3", "--pane-only", "--force") {
 		t.Errorf("U on a locked pane:\n%s", c)
 	}
 	cmds(s).reset()

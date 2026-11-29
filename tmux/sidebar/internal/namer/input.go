@@ -40,6 +40,22 @@ type PromptEntry struct {
 	Text    string
 	Session string // Claude session id the prompt came from
 	Mod     time.Time
+	// From the pane's transcript (@claude_transcript), "" when it has
+	// none or cannot be read: its latest ai-title and last-prompt.
+	Title      string
+	LastPrompt string
+}
+
+// withSession adds a Claude input's session title and the transcript's
+// latest prompt (redacted, on one line) after its prompts. A latest
+// prompt already among the prompts is not repeated.
+func withSession(in Input, pr PromptEntry) Input {
+	one := func(s string) string { return Redact(strings.Join(strings.Fields(s), " ")) }
+	in.Title = one(pr.Title)
+	if l := one(pr.LastPrompt); l != "" && !strings.Contains(strings.Join(strings.Fields(in.Prompt), " "), l) {
+		in.LastPrompt = l
+	}
+	return in
 }
 
 var shells = map[string]bool{"zsh": true, "bash": true, "sh": true, "fish": true, "dash": true, "ksh": true, "tcsh": true, "csh": true, "nu": true, "login": true}
@@ -76,8 +92,9 @@ func Folder(path, home string) (label, key string) {
 }
 
 // Gather merges what is known about a window's panes into one Input:
-// the Claude prompt wins (the active pane's, else the newest) if its pane
-// still runs Claude; otherwise
+// the Claude prompts win (the active pane's, else the newest), with that
+// session's title and latest prompt, if its pane still runs Claude;
+// otherwise
 // the last MaxCommands commands across all panes plus each pane's folder.
 func Gather(panes []PaneInfo, logs map[string][]LogEntry, prompts map[string]PromptEntry, folder func(string) (string, string)) Input {
 	var users []PaneInfo
@@ -117,6 +134,7 @@ func Gather(panes []PaneInfo, logs map[string][]LogEntry, prompts map[string]Pro
 	if best != nil {
 		in.Prompt = redacted[best.ID]
 		in.PromptPane = best.ID
+		in = withSession(in, prompts[best.ID])
 		ref = *best
 		if l, _ := folder(ref.Path); l != "" {
 			in.Folders = append([]string{l}, without(in.Folders, l)...)
@@ -141,8 +159,8 @@ func Gather(panes []PaneInfo, logs map[string][]LogEntry, prompts map[string]Pro
 	return in
 }
 
-// PaneInput is the input to name one Claude pane from: its own prompt and
-// folder. Empty when the pane has no current prompt.
+// PaneInput is the input to name one Claude pane from: its own prompts,
+// its session's title and latest prompt, and its folder. Empty when the pane has no current prompt.
 func PaneInput(panes []PaneInfo, pane string, prompts map[string]PromptEntry, folder func(string) (string, string)) Input {
 	for _, p := range panes {
 		if p.ID != pane || p.Sidebar || !p.RunsClaude() {
@@ -156,6 +174,7 @@ func PaneInput(panes []PaneInfo, pane string, prompts map[string]PromptEntry, fo
 		if in.Prompt == "" {
 			return Input{}
 		}
+		in = withSession(in, pr)
 		l, key := folder(p.Path)
 		if l != "" {
 			in.Folders = []string{l}

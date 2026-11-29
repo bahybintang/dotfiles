@@ -77,7 +77,8 @@ func TestRTargets(t *testing.T) {
 	}
 }
 
-// Locked rows: R keeps them (no call); U unlocks then names; the menu
+// Locked rows: R keeps them (no call); U unlocks, forgets the input hash
+// behind the hand-made name, then names; the menu
 // offers "Unlock & auto-name" only on a locked row.
 func TestLockedRows(t *testing.T) {
 	s := testSidebar(ui.ExpandedWidth)
@@ -97,6 +98,7 @@ func TestLockedRows(t *testing.T) {
 	s.snap.Panes[4].NameLocked = true
 	got := rPress(s, "@3", "", 'U')
 	if !strings.Contains(got, "set -wu -t @3 @name_locked") || !strings.Contains(got, "set -pu -t %4 @pane_name_locked") ||
+		!strings.Contains(got, "set -wu -t @3 @name_input") || !strings.Contains(got, "set -pu -t %4 @pane_name_input") ||
 		!hasArgs(got, "name", "--pane", "%4", "--force") {
 		t.Errorf("U on a locked one-pane window:\n%s", got)
 	}
@@ -123,13 +125,15 @@ func TestLockedRows(t *testing.T) {
 	}
 	cmds(s).reset()
 	s.menuAction("unlock", "%2")
-	if got := strings.Join(cmds(s).cmds, "\n"); !strings.Contains(got, "set -pu -t %2 @pane_name_locked") || !hasArgs(got, "--pane", "%2") {
+	if got := strings.Join(cmds(s).cmds, "\n"); !strings.Contains(got, "set -pu -t %2 @pane_name_locked") ||
+		!strings.Contains(got, "set -pu -t %2 @pane_name_input") || strings.Contains(got, "@name_input") || !hasArgs(got, "--pane", "%2") {
 		t.Errorf("menu unlock: %s", got)
 	}
 }
 
 // "Unlock all & refresh names" asks for a second Enter within 3 s, then
-// clears every lock and refreshes all.
+// clears every lock (and the input hash behind each locked name) and
+// refreshes all.
 func TestUnlockAllConfirm(t *testing.T) {
 	s := testSidebar(ui.ExpandedWidth)
 	defer stop(s)
@@ -153,6 +157,12 @@ func TestUnlockAllConfirm(t *testing.T) {
 	got := strings.Join(cmds(s).cmds, "\n")
 	if !strings.Contains(got, "set -wu -t @1 @name_locked") || !strings.Contains(got, "set -pu -t %3 @pane_name_locked") || !strings.Contains(got, "run -b") {
 		t.Errorf("second Enter: %s", got)
+	}
+	// The locked names lose their input hash (a fresh model name each);
+	// unlocked ones keep theirs (unchanged ones still skip).
+	if !strings.Contains(got, "set -wu -t @1 @name_input") || !strings.Contains(got, "set -pu -t %3 @pane_name_input") ||
+		strings.Count(got, "_input") != 2 {
+		t.Errorf("second Enter, input hashes: %s", got)
 	}
 	// Expired: the next Enter asks again.
 	cmds(s).reset()

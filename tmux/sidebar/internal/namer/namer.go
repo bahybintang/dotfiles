@@ -37,6 +37,8 @@ func Register(p Provider) { registry[p.ID] = p }
 // names are ever collected, never pane output.
 type Input struct {
 	Prompt     string   // Claude task prompt; wins over commands
+	Title      string   // the transcript's latest ai-title, redacted; only with Prompt
+	LastPrompt string   // the transcript's latest last-prompt, redacted; only with Prompt
 	Commands   []string // recent commands across the window's panes, oldest first
 	Folders    []string // folder/repo label of each pane, active pane first
 	Fg         string   // foreground command of the active pane ("" for a shell)
@@ -54,22 +56,50 @@ func (in Input) Empty() bool {
 	return in.Prompt == "" && len(in.Commands) == 0 && len(in.Folders) == 0 && in.Fg == ""
 }
 
-// maxPrompt bounds what is sent to a model.
-const maxPrompt = 1500
+// Bounds on what is sent to a model. A Claude input's text (prompts,
+// session title, latest prompt, folder) stays within maxInput bytes.
+const (
+	maxPrompt     = 1500 // runes of the prompts
+	maxTitle      = 120  // bytes of the session title
+	maxLastPrompt = 300  // bytes of the transcript's latest prompt
+	maxFolder     = 200  // bytes of the folder label
+	maxInput      = 2048 // bytes of a Claude input's whole text
+)
+
+// clip cuts s to at most runes runes and bytes bytes, marking a cut
+// with "…".
+func clip(s string, runes, bytes int) string {
+	r := []rune(s)
+	if len(r) <= runes && len(s) <= bytes {
+		return s
+	}
+	if len(r) > runes {
+		r = r[:runes]
+	}
+	for len(r) > 0 && len(string(r))+len("…") > bytes {
+		r = r[:len(r)-1]
+	}
+	return string(r) + "…"
+}
 
 // Text renders the input for a model. It never starts with "-", so it is
 // safe as the last argument of a command line.
 func (in Input) Text() string {
 	var b strings.Builder
 	if in.Prompt != "" {
-		p := in.Prompt
-		if r := []rune(p); len(r) > maxPrompt {
-			p = string(r[:maxPrompt]) + "…"
+		const head = "Task prompt:\n"
+		var tail strings.Builder
+		if in.Title != "" {
+			tail.WriteString("Session title: " + clip(in.Title, maxTitle, maxTitle) + "\n")
 		}
-		b.WriteString("Task prompt:\n" + p + "\n")
+		if in.LastPrompt != "" {
+			tail.WriteString("Latest prompt: " + clip(in.LastPrompt, maxLastPrompt, maxLastPrompt) + "\n")
+		}
 		if len(in.Folders) > 0 {
-			b.WriteString("Folder: " + in.Folders[0] + "\n")
+			tail.WriteString("Folder: " + clip(in.Folders[0], maxFolder, maxFolder) + "\n")
 		}
+		b.WriteString(head + clip(in.Prompt, maxPrompt, maxInput-len(head)-1-tail.Len()) + "\n")
+		b.WriteString(tail.String())
 		return b.String()
 	}
 	b.WriteString("Recent shell commands (oldest first):\n")

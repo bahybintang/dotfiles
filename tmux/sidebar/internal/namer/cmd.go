@@ -104,7 +104,7 @@ func Main(args []string) int {
 	defer unlock()
 
 	out, err := tmux.Run("display-message", "-p", "-t", win, "#{@name_locked}\t#{@name_key}\t#{@name_fallback}\t#{@name_input}\t#{@tmux_sidebar_job_window_naming_enabled}\t#{@tmux_sidebar_job_pane_naming_enabled}\t#{@tmux_sidebar_job_pane_describe_enabled}\t#{"+clean+"window_name}",
-		";", "list-panes", "-t", win, "-F", "#{pane_id}\t#{pane_active}\t#{@tmux_sidebar}\t#{pane_pid}\t#{@pane_name_locked}\t#{pane_current_command}\t#{@pane_name_fallback}\t#{"+clean+"@pane_name_key}\t#{@pane_name_input}\t#{"+clean+"@pane_name}\t#{pane_current_path}",
+		";", "list-panes", "-t", win, "-F", "#{pane_id}\t#{pane_active}\t#{@tmux_sidebar}\t#{pane_pid}\t#{@pane_name_locked}\t#{pane_current_command}\t#{@pane_name_fallback}\t#{"+clean+"@pane_name_key}\t#{@pane_name_input}\t#{"+clean+"@pane_name}\t#{pane_current_path}\t#{"+clean+"@claude_transcript}",
 		";", "list-panes", "-a", "-F", "live\t#{pane_id}")
 	if err != nil {
 		logf("%s: %v", win, err)
@@ -130,18 +130,20 @@ func Main(args []string) int {
 		locked: opt[0] == "1", nameKey: opt[1], fallback: opt[2] == "1", lastInput: opt[3], winName: opt[7], describe: describe,
 		opts: map[string]PaneOpts{}, logs: map[string][]LogEntry{}, prompts: map[string]PromptEntry{}}
 	live := map[string]bool{}
+	transcripts := map[string]string{} // pane: @claude_transcript
 	for _, l := range lines[1:] {
 		if id, ok := strings.CutPrefix(l, "live\t"); ok {
 			live[id] = true
 			continue
 		}
-		f := strings.SplitN(l, "\t", 11)
-		if len(f) != 11 {
+		f := strings.SplitN(l, "\t", 12)
+		if len(f) != 12 {
 			continue
 		}
 		pid, _ := strconv.Atoi(f[3])
 		r.opts[f[0]] = PaneOpts{Locked: f[4] == "1", Fallback: f[6] == "1", Key: f[7], Input: f[8], Name: f[9]}
 		r.panes = append(r.panes, PaneInfo{ID: f[0], Active: f[1] == "1", Sidebar: f[2] == "1", Pid: pid, Cmd: f[5], Path: f[10]})
+		transcripts[f[0]] = f[11]
 	}
 	if r.locked && !print && cpane == "" && (pane == "" || r.opts[pane].Locked) {
 		if force {
@@ -166,7 +168,9 @@ func Main(args []string) int {
 		}
 		r.hasClaude = true
 		if rec, st, ok := ReadRecord(PromptFile(socket, p.ID), p.Pid); ok {
-			r.prompts[p.ID] = PromptEntry{Text: PromptText(rec.Body), Session: rec.Session, Mod: st.ModTime()}
+			e := PromptEntry{Text: PromptText(rec.Body), Session: rec.Session, Mod: st.ModTime()}
+			e.Title, e.LastPrompt = SessionTitles(transcripts[p.ID])
+			r.prompts[p.ID] = e
 		}
 	}
 	home, _ := os.UserHomeDir()

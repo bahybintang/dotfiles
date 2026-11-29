@@ -110,12 +110,13 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
   with `U unlock` (yellow) for 3 s. Locked names show a dim pin (Nerd Font
   U+F435, `⌖` with `TMUX_SIDEBAR_ASCII=1`) in the mark column, expanded
   view only. **[done]**
-- `U` on the cursor's row: unlock & auto-name (clears the lock, then names
-  like `R`; an unchanged input still makes no call, `·`, and the name stays
-  unlocked for later refreshes). Hint `U unlock`, dropped before `R
-  refresh`. Settings → Actions "Unlock all & refresh names": a second Enter
-  within 3 s (the row reads "press Enter again to confirm") clears every
-  lock in the session, then runs "Refresh all". **[done]**
+- `U` on the cursor's row: unlock & auto-name (clears the lock and the
+  input hash behind the hand-made name, then names like `R`: one model
+  call even with an unchanged input, and the hand-made name is replaced;
+  see §5). Hint `U unlock`, dropped before `R refresh`. Settings → Actions
+  "Unlock all & refresh names": a second Enter within 3 s (the row reads
+  "press Enter again to confirm") clears every lock in the session (and
+  the hash behind each locked name), then runs "Refresh all". **[done]**
 - Focused keys: `j`/`k` ↑/↓ move (scrolloff 2), `gg`/`G`, `Ctrl-d`/`Ctrl-u`
   half page, `PgUp`/`PgDn` `Ctrl-f`/`Ctrl-b` page **[done]**,
   `h` parent window, Enter/`l` go there, `/` search (↑/↓ Ctrl-n/p move among
@@ -151,7 +152,16 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
   and whatever a loop runs, which made every `R` a new input and a model
   call). Claude panes: the last 3 prompts of the session, newest first
   (the hook keeps the ring in the pane's prompt file on every prompt; the
-  first prompt alone made reruns reproduce the old name). **[done]**
+  first prompt alone made reruns reproduce the old name), then the
+  session's latest `ai-title` and `last-prompt` records from its
+  transcript (`@claude_transcript`, read only under `~/.claude/projects`
+  through the same safe opener as search, last 2 MB only; a missing,
+  unreadable or outside path adds nothing, so the input is what it was
+  before). Both are redacted, on one line, part of the hash (a new
+  `ai-title` is new input), and a `last-prompt` already among the 3
+  prompts is not repeated. A Claude input stays within 2 KB (title 120 B,
+  latest prompt 300 B, folder 200 B, the prompts take the rest, cuts
+  marked `…`). **[done]**
 - Panes: Claude panes `claude: <task>` (in a single-pane window too, from
   the window's call; a window already named from the pane's very prompt
   gives the pane its name without a call); **shell panes get model names too**
@@ -179,6 +189,14 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
 - Manual: `R`, menu "Re-run auto-name", settings "Refresh all names now";
   still skips the model when unchanged and says so; skip locked names.
   **[done]**
+- **Unlock gives a fresh name**: `U`, menu "Unlock & auto-name" and
+  settings "Unlock all & refresh names" clear the lock **and** the input
+  hash behind each locked name (`@name_input` / `@pane_name_input`): a
+  hand-made name was not made from that input, so the next naming makes
+  exactly one model call even when nothing new was logged and replaces
+  it. `R` afterwards with nothing new makes no call again. Unlock all
+  clears the hash of locked names only; unlocked names keep theirs and
+  still skip when unchanged. `U` on an unlocked row is `R`. **[done]**
 - Command log: pure-zsh `preexec` per pane (no spawn per command), commands
   starting with a space never logged, secrets redacted (shared Go/zsh rule
   table, 100+ cases). **[done]**

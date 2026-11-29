@@ -200,7 +200,10 @@ func (s *Sidebar) nameArgs(win, pane string) []string {
 
 // rowLocks are the lock options a row's name is protected by: what R
 // leaves alone and U clears. A single-pane window's row is its window
-// and its pane.
+// and its pane. unset also forgets each locked name's input hash
+// (@name_input, @pane_name_input): a hand-made name was not made from
+// that input, so after U the next naming calls the model once even when
+// nothing new was logged, and replaces it.
 func (s *Sidebar) rowLocks(win, pane string) (locked bool, unset []string) {
 	users := s.snap.UserPanes(win)
 	if pane == "" && len(users) == 1 {
@@ -210,13 +213,13 @@ func (s *Sidebar) rowLocks(win, pane string) (locked bool, unset []string) {
 	if w := s.snap.Window(win); w != nil && (pane == "" || len(users) == 1) {
 		winLocked = w.Locked
 		if winLocked {
-			unset = append(unset, "set -wu -t "+win+" @name_locked")
+			unset = append(unset, unlockWindow(win)...)
 		}
 	}
 	if p := s.snap.Pane(pane); p != nil {
 		paneLocked = p.NameLocked
 		if paneLocked {
-			unset = append(unset, "set -pu -t "+pane+" @pane_name_locked")
+			unset = append(unset, unlockPane(pane)...)
 		}
 	}
 	switch {
@@ -251,9 +254,21 @@ func (s *Sidebar) renameNow(win, pane string) {
 	s.runBackground(s.nameArgs(win, pane)...)
 }
 
+// unlockWindow and unlockPane clear a lock and the input hash behind the
+// name (see rowLocks).
+func unlockWindow(win string) []string {
+	return []string{"set -wu -t " + win + " @name_locked", "set -wu -t " + win + " @name_input"}
+}
+
+func unlockPane(pane string) []string {
+	return []string{"set -pu -t " + pane + " @pane_name_locked", "set -pu -t " + pane + " @pane_name_input"}
+}
+
 // unlockRename is U and the menu's "Unlock & auto-name": the row's lock
-// goes, then it is named like R (an unchanged input still makes no call,
-// and the name stays, now unlocked, for later refreshes).
+// and the input hash behind its hand-made name go, then it is named like
+// R. With the hash gone, an unchanged input still makes exactly one model
+// call and the hand-made name is replaced; R afterwards skips again until
+// the input changes. An unlocked row is just R.
 func (s *Sidebar) unlockRename(win, pane string) {
 	_, unset := s.rowLocks(win, pane)
 	if len(unset) > 0 {
@@ -272,17 +287,22 @@ func (s *Sidebar) unlockRename(win, pane string) {
 }
 
 // unlockAll is the settings action "Unlock all & refresh names" after its
-// confirmation: every lock in the session goes, then Refresh all.
+// confirmation: every lock in the session goes, with the input hash behind
+// each locked name (so each gets a fresh model name), then Refresh all.
+// Names that were not locked keep their hash and skip when unchanged.
 func (s *Sidebar) unlockAll() {
 	var unset []string
+	n := 0
 	for _, w := range s.snap.Windows {
 		if w.Locked {
-			unset = append(unset, "set -wu -t "+w.ID+" @name_locked")
+			unset = append(unset, unlockWindow(w.ID)...)
+			n++
 		}
 	}
 	for _, p := range s.snap.Panes {
 		if p.Role == "" && p.NameLocked {
-			unset = append(unset, "set -pu -t "+p.ID+" @pane_name_locked")
+			unset = append(unset, unlockPane(p.ID)...)
+			n++
 		}
 	}
 	if len(unset) > 0 {
@@ -297,7 +317,7 @@ func (s *Sidebar) unlockAll() {
 			s.snap.Panes[i].NameLocked = false
 		}
 	}
-	s.logAct(namer.GlyphDone, "unlocked "+strconv.Itoa(len(unset))+" names")
+	s.logAct(namer.GlyphDone, "unlocked "+strconv.Itoa(n)+" names")
 	s.refreshAll()
 }
 
