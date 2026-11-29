@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -28,11 +30,17 @@ type block struct {
 // It attaches with ignore-size,no-output so it never sizes windows; other
 // code that counts clients must skip client_control_mode=1.
 //
-// Replies are matched to commands by order. A reply that never comes (Run
-// times out) would shift every later reply onto the wrong command, so a
-// timeout kills the client instead: Done closes and the owner restarts.
-// (The %begin command number cannot be used to match: tmux numbers
-// commands server-wide, so the client does not know it in advance.)
+// tmux replies with one %begin/%end block per command executed, not per
+// line: a ";"-joined line of 20 commands gives 20 blocks, an if-shell gives
+// one for itself plus one per inner command, and the first top-level error
+// ends the line. So Run does not count replies: it follows each line with a
+// sentinel line (display -p <token>) and takes every block up to the
+// sentinel's. The client's queue runs in order, even across if-shell's
+// shell wait, so the sentinel always comes last. (The %begin command number
+// cannot be used to match: tmux numbers commands server-wide.)
+//
+// A reply that never comes (Run times out) kills the client: Done closes
+// and the owner restarts.
 type Control struct {
 	cmd     *exec.Cmd
 	stdin   io.WriteCloser
@@ -41,6 +49,12 @@ type Control struct {
 	Events  chan Event
 	Done    chan struct{}
 	timeout time.Duration
+	// waiting is set while a Run reads replies; the reader then blocks to
+	// hand each one over instead of dropping it.
+	waiting  atomic.Bool
+	stop     chan struct{}
+	stopOnce sync.Once
+	seq      int
 }
 
 // Dial attaches a control client to session (an id like "$0").
@@ -74,6 +88,7 @@ func newControl(stdin io.WriteCloser, stdout io.Reader) *Control {
 		resp:    make(chan block, 16),
 		Events:  make(chan Event, 512),
 		Done:    make(chan struct{}),
+		stop:    make(chan struct{}),
 		timeout: 3 * time.Second,
 	}
 	go c.read(stdout)
@@ -91,15 +106,8 @@ func (c *Control) read(r io.Reader) {
 		if cur != nil {
 			if strings.HasPrefix(line, "%end ") || strings.HasPrefix(line, "%error ") {
 				cur.err = strings.HasPrefix(line, "%error ")
-				if mine {
-					select {
-					case c.resp <- *cur:
-					default:
-						// Nobody is waiting for this many replies: the
-						// stream no longer lines up with our commands.
-						c.kill()
-						return
-					}
+				if mine && !c.deliver(*cur) {
+					return
 				}
 				cur = nil
 				continue
@@ -132,7 +140,28 @@ func (c *Control) read(r io.Reader) {
 	}
 }
 
+// deliver hands a reply to Run. It never drops one a Run is waiting for
+// (a line can produce any number of blocks), and never blocks when no Run
+// is waiting: a stray reply is dropped, since the sentinel resyncs Run.
+// It returns false once the client is being killed.
+func (c *Control) deliver(b block) bool {
+	if c.waiting.Load() {
+		select {
+		case c.resp <- b:
+			return true
+		case <-c.stop:
+			return false
+		}
+	}
+	select {
+	case c.resp <- b:
+	default:
+	}
+	return true
+}
+
 func (c *Control) kill() {
+	c.stopOnce.Do(func() { close(c.stop) })
 	if c.cmd != nil && c.cmd.Process != nil {
 		c.cmd.Process.Kill()
 	}
@@ -141,8 +170,10 @@ func (c *Control) kill() {
 	}
 }
 
-// Run sends commands as one line and returns each command's output lines.
-// On a timeout the control client is killed (see Control).
+// Run sends commands as one line and returns the output of every reply
+// block tmux sent for it, in order: one per command run (see Control for
+// if-shell). tmux stops the line at the first failing command; the error is
+// returned with the output so far. On a timeout the client is killed.
 func (c *Control) Run(cmds ...string) ([][]string, error) {
 	if len(cmds) == 0 {
 		return nil, nil
@@ -158,7 +189,7 @@ func (c *Control) Run(cmds ...string) ([][]string, error) {
 	if strings.ContainsAny(line, "\n\r") {
 		return nil, errors.New("tmux: newline in command")
 	}
-	// Replies left over from an earlier failed line would be read as ours.
+	// Replies left over from a timed-out line would be read as ours.
 	for drained := false; !drained; {
 		select {
 		case <-c.resp:
@@ -166,23 +197,26 @@ func (c *Control) Run(cmds ...string) ([][]string, error) {
 			drained = true
 		}
 	}
-	if _, err := io.WriteString(c.stdin, line+"\n"); err != nil {
+	c.seq++
+	token := "tmux-sidebar-sync-" + strconv.Itoa(c.seq)
+	c.waiting.Store(true)
+	defer c.waiting.Store(false)
+	if _, err := io.WriteString(c.stdin, line+"\ndisplay -p "+token+"\n"); err != nil {
 		return nil, err
 	}
 	out := make([][]string, 0, len(cmds))
 	var firstErr error
 	timeout := time.NewTimer(c.timeout)
 	defer timeout.Stop()
-	for range cmds {
+	for {
 		select {
 		case b := <-c.resp:
+			if !b.err && len(b.lines) == 1 && b.lines[0] == token {
+				return out, firstErr
+			}
 			out = append(out, b.lines)
 			if b.err && firstErr == nil {
 				firstErr = fmt.Errorf("tmux: %s", strings.Join(b.lines, " "))
-			}
-			if b.err {
-				// tmux stops the line at the first failing command.
-				return out, firstErr
 			}
 		case <-c.Done:
 			return out, errors.New("tmux: control client exited")
@@ -191,11 +225,11 @@ func (c *Control) Run(cmds ...string) ([][]string, error) {
 			return out, errors.New("tmux: control command timed out; control client killed")
 		}
 	}
-	return out, firstErr
 }
 
 // Close detaches the control client.
 func (c *Control) Close() {
+	c.stopOnce.Do(func() { close(c.stop) })
 	c.stdin.Close()
 	if c.cmd == nil {
 		return

@@ -237,7 +237,7 @@ func TestExpandedDetail(t *testing.T) {
 		{"", "/var/log", 2, "     /var/log                  "},
 		{"", "~/Documents/Personal/Repositories/knowledge", 2, "     …/Repositories/knowledge  "},
 		{"", "~/averyveryveryveryverylongfoldername", 2, "     …eryveryverylongfoldername"},
-		{"feature/a-really-long-branch-name", "", 2, "     on feature/a-really-long-…"},
+		{"feature/a-really-long-branch-name", "", 2, "     on feature/a-really-long… "},
 	}
 	for _, c := range cases {
 		v := sample(ExpandedWidth)
@@ -254,6 +254,26 @@ func TestExpandedDetail(t *testing.T) {
 		}
 		if g.PlusY != g.RowY[3]+c.lines {
 			t.Errorf("%+v: + at %d after row at %d", c, g.PlusY, g.RowY[3])
+		}
+	}
+}
+
+func TestTruncate(t *testing.T) {
+	for _, c := range []struct {
+		in   string
+		w    int
+		want string
+	}{
+		{"payments service", 10, "payments…"},
+		{"k9s · prod", 7, "k9s…"},
+		{"api-gateway", 5, "api…"},
+		{"tmux sidebar", 11, "tmux sideb…"},
+		{"src/lib/x", 5, "src…"},
+		{"short", 8, "short"},
+		{"   x", 3, "…"},
+	} {
+		if got := Truncate(c.in, c.w); got != c.want {
+			t.Errorf("Truncate(%q, %d) = %q, want %q", c.in, c.w, got, c.want)
 		}
 	}
 }

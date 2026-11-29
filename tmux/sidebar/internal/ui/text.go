@@ -40,7 +40,9 @@ func Width(s string) int {
 	return n
 }
 
-// Truncate cuts s to at most w cells, ending in "…" when cut.
+// Truncate cuts s to at most w cells, ending in "…" when cut. Spaces and
+// separators left dangling at the cut are dropped ("payments…", not
+// "payments …").
 func Truncate(s string, w int) string {
 	if w <= 0 {
 		return ""
@@ -58,8 +60,7 @@ func Truncate(s string, w int) string {
 		b.WriteRune(r)
 		n += rw
 	}
-	b.WriteRune('…')
-	return b.String()
+	return strings.TrimRight(b.String(), " ·-/|:,") + "…"
 }
 
 // TruncateLeft cuts s to at most w cells from the left, starting with "…"
