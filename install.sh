@@ -131,6 +131,119 @@ install_tmux() {
   warn "Run prefix+I inside tmux to install plugins"
 }
 
+# ── Tmux sidebar (Go binary) ───────────────────────────────────────────────────
+# Builds tmux/sidebar with the latest stable Go (installed through gvm, never made
+# the gvm default) into ~/.local/bin/tmux-sidebar. Rebuilds only when the Go
+# sources or the Go version change. TMUX_SIDEBAR_BIN / TMUX_SIDEBAR_STATE_DIR
+# override the output paths (used for testing).
+sha256_stdin() {
+  if installed sha256sum; then sha256sum | cut -d' ' -f1
+  else shasum -a 256 | cut -d' ' -f1
+  fi
+}
+
+# Prints the path of a usable `go` binary, preferring the latest stable release.
+sidebar_go() {
+  local gvm_dir="${GVM_DIR:-$HOME/.gvm}" latest=""
+  latest="$(curl -fsSL --max-time 10 'https://go.dev/VERSION?m=text' 2>/dev/null | head -1 || true)"
+  [[ "$latest" =~ ^go[0-9]+(\.[0-9]+)+$ ]] || latest=""
+
+  if [[ -n "$latest" ]]; then
+    if [[ -x "$gvm_dir/gos/$latest/bin/go" ]]; then
+      skip "Go $latest (gvm)" >&2
+      echo "$gvm_dir/gos/$latest/bin/go"; return 0
+    fi
+    if [[ -s "$gvm_dir/scripts/gvm" ]]; then
+      info "Installing Go $latest with gvm (binary)..." >&2
+      # gvm is not written for set -eu, so run it in a relaxed subshell.
+      # shellcheck disable=SC1091
+      if ( set +eu; source "$gvm_dir/scripts/gvm"; gvm install "$latest" -B ) >&2 \
+        && [[ -x "$gvm_dir/gos/$latest/bin/go" ]]; then
+        success "Go $latest" >&2
+        echo "$gvm_dir/gos/$latest/bin/go"; return 0
+      fi
+      warn "gvm install $latest failed" >&2
+    else
+      warn "gvm not found at $gvm_dir" >&2
+    fi
+  else
+    warn "Could not read the latest Go version from go.dev" >&2
+  fi
+
+  # Fallback: newest Go already installed by gvm, then any go on PATH.
+  local newest=""
+  if [[ -d "$gvm_dir/gos" ]]; then
+    newest="$(find "$gvm_dir/gos" -mindepth 1 -maxdepth 1 -name 'go*' -exec basename {} \; \
+      | sort -V | while read -r v; do if [[ -x "$gvm_dir/gos/$v/bin/go" ]]; then echo "$v"; fi; done | tail -1)"
+  fi
+  if [[ -n "$newest" ]]; then
+    warn "Falling back to gvm Go $newest" >&2
+    echo "$gvm_dir/gos/$newest/bin/go"; return 0
+  fi
+  if installed go; then
+    warn "Falling back to $(command -v go)" >&2
+    command -v go; return 0
+  fi
+  return 1
+}
+
+install_tmux_sidebar() {
+  header "Tmux sidebar"
+  local src="$DOTFILES_DIR/tmux/sidebar"
+  local bin="${TMUX_SIDEBAR_BIN:-$HOME/.local/bin/tmux-sidebar}"
+  local state="${TMUX_SIDEBAR_STATE_DIR:-$HOME/.local/share/tmux-sidebar}"
+  local hash_file="$state/build.hash"
+
+  if [[ ! -f "$src/go.mod" ]]; then
+    warn "No Go module at $src, skipping tmux-sidebar"
+    return 0
+  fi
+
+  local go goversion
+  if ! go="$(sidebar_go)"; then
+    warn "No Go toolchain available, skipping tmux-sidebar"
+    return 0
+  fi
+  # Let go find its own GOROOT (a symlinked /opt/homebrew/bin/go would give a
+  # wrong one), and drop cross-compile settings from the caller's shell.
+  # Run inside $src so GOTOOLCHAIN reports the version that actually builds.
+  local -a goenv=(env -u GOROOT -u GOOS -u GOARCH CGO_ENABLED=0)
+  if ! goversion="$(cd "$src" && "${goenv[@]}" "$go" env GOVERSION)"; then
+    warn "Could not run $go, skipping tmux-sidebar"
+    return 0
+  fi
+
+  local hash
+  hash="$(
+    cd "$src"
+    {
+      echo "$goversion"
+      find . -type f \( -name '*.go' -o -name go.mod -o -name go.sum \) -print \
+        | LC_ALL=C sort | while read -r f; do
+            printf '%s  %s\n' "$(sha256_stdin < "$f")" "$f"
+          done
+    } | sha256_stdin
+  )"
+
+  if [[ -x "$bin" && -f "$hash_file" && "$(cat "$hash_file")" == "$hash" ]]; then
+    skip "tmux-sidebar ($goversion, sources unchanged)"
+    return 0
+  fi
+
+  info "Building tmux-sidebar with $goversion..."
+  mkdir -p "$(dirname "$bin")" "$state"
+  if ! ( cd "$src" && "${goenv[@]}" "$go" build -trimpath -ldflags "-s -w" -o "$bin" . ); then
+    warn "tmux-sidebar build failed, keeping the existing binary"
+    return 0
+  fi
+  echo "$hash" > "$hash_file"
+  success "tmux-sidebar → $bin"
+
+  if [[ -n "${TMUX:-}" ]] || pgrep -x tmux >/dev/null 2>&1; then
+    info "tmux is running: run ${BOLD}tmux source ~/.tmux.conf${RESET} to start the sidebar"
+  fi
+}
+
 # ── Neovim ─────────────────────────────────────────────────────────────────────
 install_neovim() {
   header "Neovim"
@@ -366,6 +479,7 @@ ${BOLD}Options:${RESET}
   --optional       Also install optional packages (shell-gpt, ollama)
   --no-gui         Skip GUI app installation (useful for servers)
   --dotfiles-only  Only link dotfiles, skip all package installation
+                   (also skips building the tmux-sidebar Go binary)
   -h, --help       Show this help
 
 ${BOLD}Examples:${RESET}
@@ -403,6 +517,7 @@ main() {
     install_tmux
     install_neovim
     install_lang_managers
+    install_tmux_sidebar
     install_cloud
     install_containers
     $opt_no_gui  || install_gui_apps

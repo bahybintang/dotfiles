@@ -28,7 +28,7 @@ cd ~/.dotfiles
 ./install.sh
 ```
 
-The installer sets up all packages and links the dotfiles automatically. It's safe to re-run — every step checks if it's already installed.
+The installer sets up all packages and links the dotfiles automatically. It also builds the Go tmux sidebar (`tmux/sidebar`) into `~/.local/bin/tmux-sidebar` with the latest stable Go, installed through gvm, and rebuilds it only when its sources or the Go version change. It's safe to re-run — every step checks if it's already installed.
 
 ## Installer options
 
@@ -36,7 +36,7 @@ The installer sets up all packages and links the dotfiles automatically. It's sa
 ./install.sh                  # Full install
 ./install.sh --optional       # Full install + AI tools (shell-gpt, ollama)
 ./install.sh --no-gui         # Skip GUI apps (useful for servers)
-./install.sh --dotfiles-only  # Only link dotfiles, skip package installation
+./install.sh --dotfiles-only  # Only link dotfiles, skip package installation and the sidebar build
 ./install.sh --help           # Show all options
 ```
 

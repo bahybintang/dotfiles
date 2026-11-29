@@ -1,0 +1,4 @@
+# Only .tmux.conf belongs in $HOME. scripts/ and sidebar/ are used from the
+# repo path (~/.dotfiles/tmux/...); the sidebar is built into ~/.local/bin.
+^/scripts
+^/sidebar
