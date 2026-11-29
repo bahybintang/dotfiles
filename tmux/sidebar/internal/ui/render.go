@@ -724,8 +724,8 @@ func (v View) counts() (wins, busy, wait, done, idle, failed int) {
 	return
 }
 
-// summaryLine is ` ≡5  ●1  ◐1  ✓2  ○1  ✕0` (windows, working, waiting
-// for you, done and not visited, idle, failed; zeros grey) with the
+// summaryLine is ` ≡5  ●1  ◐1  ✓2  ○1` (windows, working, waiting
+// for you, done and not visited, idle, failed; zero counts hidden) with the
 // collapse button ‹ (expand ›) at the right. The rail shows only the
 // non-zero working and waiting counts, when they fit.
 func (v View) summaryLine(w int, bg string, bx int) string {
@@ -748,7 +748,8 @@ func (v View) summaryLine(w int, bg string, bx int) string {
 	segs := []seg{{" ", style{}}}
 	used := 1
 	for _, it := range items {
-		if !v.Expanded() && it.n == 0 {
+		// Zero counts are noise; the window count stays so the line is never empty.
+		if it.n == 0 && it.glyph != "≡" {
 			continue
 		}
 		s := it.glyph + strconv.Itoa(it.n)
@@ -1002,7 +1003,48 @@ func (v View) footer(out []string, w int, bg string, wrap func(string) string) {
 	if h >= 2 {
 		out[h-2] = wrap(line(w, bg, seg{" " + repeat("─", w-2) + " ", style{fg: Surface0}}))
 	}
+	if v.Cursor != nil || v.Search != nil || v.Edit != nil {
+		out[h-1] = wrap(line(w, bg, v.keyHints(w)...))
+		return
+	}
 	out[h-1] = wrap(line(w, bg, v.footerInfo(w)...))
+}
+
+// keyHints replaces the session line while the sidebar has keyboard focus,
+// so the keys are discoverable without a help screen. Hints are dropped from
+// the right until they fit.
+func (v View) keyHints(w int) []seg {
+	type hint struct{ key, label string }
+	// "/" goes first when room runs out: the search row at the top already shows it.
+	hints := []hint{{"j/k", "move"}, {"⏎", "go"}, {"r", "rename"}, {"x", "close"}, {"/", "search"}, {"esc", "back"}}
+	switch {
+	case v.Edit != nil:
+		hints = []hint{{"⏎", "save"}, {"esc", "cancel"}}
+	case v.Search != nil:
+		hints = []hint{{"↑↓", "move"}, {"⏎", "go"}, {"esc", "clear"}}
+	}
+	width := func(hs []hint) int {
+		n := 1
+		for i, h := range hs {
+			if i > 0 {
+				n += 2
+			}
+			n += Width(h.key) + 1 + Width(h.label)
+		}
+		return n + 1
+	}
+	for len(hints) > 1 && width(hints) > w {
+		// Keep "esc" last: it is the way out.
+		hints = append(hints[:len(hints)-2], hints[len(hints)-1])
+	}
+	segs := []seg{{" ", style{}}}
+	for i, h := range hints {
+		if i > 0 {
+			segs = append(segs, seg{"  ", style{}})
+		}
+		segs = append(segs, seg{h.key, style{fg: Subtext1, bold: true}}, seg{" " + h.label, style{fg: Overlay1}})
+	}
+	return segs
 }
 
 func (v View) footerInfo(w int) []seg {

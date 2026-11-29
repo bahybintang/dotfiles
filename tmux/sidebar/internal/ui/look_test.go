@@ -48,7 +48,7 @@ func golden(t *testing.T, name string, got, want []string) {
 
 func TestRenderExpanded(t *testing.T) {
 	golden(t, "expanded", plain(Render(sample(ExpandedWidth))), []string{
-		" ≡4  ●1  ◐1  ✓1  ○1  ✕0               ‹ ",
+		" ≡4  ●1  ◐1  ✓1  ○1                   ‹ ",
 		"  /  search                             ",
 		"                                        ",
 		"  1  dotfiles screen unlock             ",
@@ -91,7 +91,7 @@ func TestOverlayEdgeAndButton(t *testing.T) {
 	v := sample(ExpandedWidth)
 	v.Pinned, v.Collapsed = false, true
 	p := plain(Render(v))
-	if p[0] != " ≡4  ●1  ◐1  ✓1  ○1  ✕0              › │" {
+	if p[0] != " ≡4  ●1  ◐1  ✓1  ○1                  › │" {
 		t.Errorf("overlay summary %q", p[0])
 	}
 	for i, l := range p {
@@ -140,13 +140,13 @@ func TestCrowdedDegradation(t *testing.T) {
 		want  []string
 	}{
 		{29, LevelNoBlanks, []string{
-			" ≡4  ●1  ◐1  ✓1  ○1  ✕0               ‹ ",
+			" ≡4  ●1  ◐1  ✓1  ○1                   ‹ ",
 			"  /  search                             ",
 			"  1  dotfiles screen unlock             ",
 			"   ├   nvim · sidebar                   ",
 		}},
 		{16, LevelNoDetails, []string{
-			" ≡4  ●1  ◐1  ✓1  ○1  ✕0               ‹ ",
+			" ≡4  ●1  ◐1  ✓1  ○1                   ‹ ",
 			"  /  search                             ",
 			"  1  dotfiles screen unlock             ",
 			"   ├   nvim · sidebar                   ",
@@ -160,7 +160,7 @@ func TestCrowdedDegradation(t *testing.T) {
 			"  +  new window                         ",
 		}},
 		{10, LevelNoPanes, []string{
-			" ≡4  ●1  ◐1  ✓1  ○1  ✕0               ‹ ",
+			" ≡4  ●1  ◐1  ✓1  ○1                   ‹ ",
 			"  /  search                             ",
 			"  1  dotfiles screen unlock             ",
 			"▎ 2  testing                            ",
@@ -169,7 +169,7 @@ func TestCrowdedDegradation(t *testing.T) {
 			"  +  new window                         ",
 		}},
 		{6, LevelNoPanes, []string{
-			" ≡4  ●1  ◐1  ✓1  ○1  ✕0               ‹ ",
+			" ≡4  ●1  ◐1  ✓1  ○1                   ‹ ",
 			"  /  search                             ",
 			"  1  dotfiles screen unlock             ",
 			"▎ 2  testing                            ",
@@ -320,7 +320,7 @@ func TestSearchFilters(t *testing.T) {
 	v := sample(ExpandedWidth)
 	v.Search = &Search{Query: []rune("HOOK te")}
 	golden(t, "search", plain(Render(v)), []string{
-		" ≡4  ●1  ◐1  ✓1  ○1  ✕0               ‹ ",
+		" ≡4  ●1  ◐1  ✓1  ○1                   ‹ ",
 		"  /  HOOK te                            ",
 		"                                        ",
 		"  1  dotfiles screen unlock             ",
@@ -465,5 +465,45 @@ func TestBranchMark(t *testing.T) {
 	got := plain(Render(sample(ExpandedWidth)))
 	if got[5] != "   │   ⎇ sidebar-v2                     " {
 		t.Errorf("ascii line 5 = %q", got[5])
+	}
+}
+
+// Zero counts are hidden; the window count always shows.
+func TestSummaryHidesZeroCounts(t *testing.T) {
+	v := View{Width: ExpandedWidth, Height: 10, Pinned: true, Session: "s",
+		Rows: []Row{{ID: "@1", Index: 1, Name: "a"}}}
+	got := plain(Render(v))[0]
+	if !strings.Contains(got, "≡1") || strings.ContainsAny(got, "●◐✓○✕") {
+		t.Errorf("summary %q: want only ≡1", got)
+	}
+}
+
+// With keyboard focus the footer shows key hints instead of the session,
+// keeps "esc" when it has to drop hints, and switches set for search and edit.
+func TestKeyHintsFooter(t *testing.T) {
+	v := sample(ExpandedWidth)
+	v.Cursor = &Cursor{}
+	last := func(v View) string { p := plain(Render(v)); return p[len(p)-1] }
+	if got := last(v); !strings.Contains(got, "j/k move") || !strings.Contains(got, "esc back") || strings.Contains(got, v.Session+" ") && strings.HasPrefix(got, " "+v.Session) {
+		t.Errorf("focused footer %q", got)
+	}
+	v.Search = &Search{}
+	if got := last(v); !strings.Contains(got, "esc clear") {
+		t.Errorf("search footer %q", got)
+	}
+	v.Search, v.Edit = nil, &Edit{}
+	if got := last(v); !strings.Contains(got, "⏎ save") || !strings.Contains(got, "esc cancel") {
+		t.Errorf("edit footer %q", got)
+	}
+	v.Edit = nil
+	v.Width = CollapsedWidth
+	v.Collapsed = true
+	if got := last(v); !strings.Contains(got, "esc back") {
+		t.Errorf("narrow footer %q lost esc", got)
+	}
+	for _, l := range plain(Render(v)) {
+		if Width(l) != v.Width {
+			t.Fatalf("line width %d != %d: %q", Width(l), v.Width, l)
+		}
 	}
 }
