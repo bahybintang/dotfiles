@@ -272,18 +272,42 @@ func unlockPane(pane string) []string {
 // R. With the hash gone, an unchanged input still makes exactly one model
 // call and the hand-made name is replaced; R afterwards skips again until
 // the input changes. An unlocked row is just R.
-func (s *Sidebar) unlockRename(win, pane string) {
-	_, unset := s.rowLocks(win, pane)
-	if len(unset) > 0 {
-		id := win
-		if pane != "" {
-			id = pane
+func (s *Sidebar) unlockRename(win, pane string) { s.unlockAndName(win, pane, false) }
+
+// rerunName is `a`, "re-run auto-name" for real: U, and the input hash of
+// an unlocked name goes too, so the row makes exactly one model call even
+// when nothing new was logged (R would log "unchanged, no call"). The
+// targets are the ones nameArgs names: a multi-pane header its window, a
+// pane of a multi-pane window that pane, a single-pane window both.
+func (s *Sidebar) rerunName(win, pane string) { s.unlockAndName(win, pane, true) }
+
+func (s *Sidebar) unlockAndName(win, pane string, fresh bool) {
+	locked, unset := s.rowLocks(win, pane)
+	id := win
+	if pane != "" {
+		id = pane
+	}
+	if fresh {
+		users := s.snap.UserPanes(win)
+		p := pane
+		if p == "" && len(users) == 1 {
+			p = users[0].ID
 		}
+		if p == "" || len(users) == 1 {
+			unset = append(unset, "set -wu -t "+win+" @name_input")
+		}
+		if p != "" {
+			unset = append(unset, "set -pu -t "+p+" @pane_name_input")
+		}
+	}
+	if len(unset) > 0 {
 		if _, err := s.tm.Run(unset...); err != nil {
 			s.act(namer.GlyphFail, "unlock "+id+": "+err.Error())
 			return
 		}
-		s.logAct(namer.GlyphDone, "unlocked "+id)
+		if locked {
+			s.logAct(namer.GlyphDone, "unlocked "+id)
+		}
 	}
 	s.hintUnlockAt = time.Time{}
 	s.runBackground(s.nameArgs(win, pane)...)

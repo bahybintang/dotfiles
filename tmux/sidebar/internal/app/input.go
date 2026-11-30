@@ -1018,16 +1018,19 @@ func (s *Sidebar) navKey(k ui.Key) bool {
 		s.openSettings()
 	case r == 'L':
 		s.openLog()
-	case r == 'R' || r == 'U':
+	case r == 'R' || r == 'U' || r == 'a':
 		if h, ok := s.cursorHit(); ok {
 			win := s.rows[h.Row].ID
 			pane := ""
 			if h.IsPane() {
 				pane = s.hitID(h)
 			}
-			if r == 'U' {
+			switch r {
+			case 'a':
+				s.rerunName(win, pane)
+			case 'U':
 				s.unlockRename(win, pane)
-			} else {
+			default:
 				s.renameNow(win, pane)
 			}
 		}

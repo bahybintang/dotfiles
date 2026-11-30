@@ -44,6 +44,17 @@ Status legend: **[done]** shipped on `master`, **[done]** being built on branch
   open overlay's right edge resizes the same way (released past ~26 it
   pins the sidebar at that width; narrower, or no movement, keeps the
   rail). **[done]**
+- **The user's own pane borders stay draggable with the mouse**, up/down
+  as well as left/right. tmux 3.8 keeps a floating pane's cell in the
+  tiled layout tree, after the pane that was active when it was created,
+  and its border search breaks on a floating cell between two stacked
+  panes (dragging their border does nothing). The sidebar's floating pane
+  is therefore created after the window's bottom-right pane (the deepest
+  last child, where a floating cell hides no border), and the sync moves
+  it there again (at most every 2 s, never mid-drag or zoomed) when the
+  active window's layout shows a tiled cell after it. The control client
+  attaches with `new-layouts` so `#{window_layout}` is the JSON form that
+  lists floating cells. **[done]**
 - Status bar off while the sidebar runs; it comes back if the sidebar is
   missing or crashes. **[done]**
 
@@ -134,13 +145,17 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
   "Unlock all & refresh names": a second Enter within 3 s (the row reads
   "press Enter again to confirm") clears every lock in the session (and
   the hash behind each locked name), then runs "Refresh all". **[done]**
+- `a` on the cursor's row: re-run auto-name for real. Like `U`, and the
+  input hash of an unlocked name goes too, so it makes exactly one model
+  call even when nothing new was logged (where `R` logs "unchanged, no
+  call" and changes nothing). **[done]**
 - Focused keys: `j`/`k` ↑/↓ move (scrolloff 2), `gg`/`G`, `Ctrl-d`/`Ctrl-u`
   half page, `PgUp`/`PgDn` `Ctrl-f`/`Ctrl-b` page **[done]**,
   `h` parent window, Enter/`l` go there, `/` search (↑/↓ Ctrl-n/p move among
   the matches on screen, content-only matches included; the first result
   is selected when results appear and the cursor stays on its item, not
   its index, when the list re-ranks; Esc clears), `r` rename, `x` close, `n` new window, `c` compact
-  **[done]**, `s` settings **[done]**, `R` refresh name **[done]**, `L` activity
+  **[done]**, `s` settings **[done]**, `R` refresh name **[done]**, `a` re-run auto-name **[done]**, `L` activity
   log **[done]**, Esc/`q`/Ctrl-c back to the previous pane. **[done core]**
 - Footer hints while focused, dropped from the right to fit, `esc` always
   kept: `j/k move  ⏎ go  r rename  esc back`; search and edit have their own
