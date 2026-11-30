@@ -2,6 +2,10 @@ shell-integration = "zsh"
 command = zsh -l -c "tmux attach -t base || tmux new -s base"
 font-family = "JetBrainsMono Nerd Font"
 background-opacity = 1
+# Apply that opacity to cells with a painted background too (the tmux
+# sidebar's darker shade, tmux and Neovim fills), so with opacity < 1 they
+# stay see-through instead of solid. No effect at opacity 1.
+background-opacity-cells = true
 theme = Catppuccin Mocha
 cursor-style = "bar"
 keybind = global:cmd+shift+space=toggle_quick_terminal
