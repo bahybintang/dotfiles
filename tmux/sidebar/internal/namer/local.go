@@ -10,7 +10,8 @@ func init() {
 }
 
 // localNamer names without a model: the foreground command and folder
-// ("k9s · prod-eu"), else Claude's session name, else the folder or repo.
+// ("k9s · prod-eu"), else a window's first pane name, else Claude's
+// session name, else the folder or repo.
 type localNamer struct{}
 
 func (localNamer) Name(_ context.Context, in Input) (string, error) {
@@ -23,6 +24,8 @@ func (localNamer) Name(_ context.Context, in Input) (string, error) {
 		return in.Fg + " · " + folder, nil
 	case in.Fg != "":
 		return in.Fg, nil
+	case len(in.PaneNames) > 0:
+		return WindowName(in.PaneNames[0]), nil
 	case in.ClaudeName != "":
 		return in.ClaudeName, nil
 	case folder != "":

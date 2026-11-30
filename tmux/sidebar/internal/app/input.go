@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/jobs"
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/search"
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/tmux"
 	"github.com/bahybintang/dotfiles/tmux/sidebar/internal/ui"
@@ -302,8 +303,8 @@ func (s *Sidebar) enterKbd() {
 const refocusGrace = 2 * time.Second
 
 // focusCursor is prefix+e: keyboard mode with the cursor on the active
-// window's row, or its active pane's row in a multi-pane window, so r, R
-// and U act on what the user is looking at. Pressed again while the
+// window's active pane's line (in a single-pane window too), so r, R, U
+// and a act on the pane the user is looking at; k goes up to the window. Pressed again while the
 // sidebar has focus, or within refocusGrace of leaving, the cursor stays.
 func (s *Sidebar) focusCursor() {
 	me := s.me()
@@ -319,7 +320,7 @@ func (s *Sidebar) focusCursor() {
 		s.curWin, s.curPane, s.curLost = "", "", false
 		if a := s.snap.ActiveWindow(); a != nil {
 			s.curWin = a.ID
-			if users := s.snap.UserPanes(a.ID); len(users) > 1 {
+			if users := s.snap.UserPanes(a.ID); len(users) > 0 {
 				s.curPane = s.activeUserPane(a.ID, users)
 			}
 		}
@@ -688,7 +689,7 @@ func (s *Sidebar) menuAction(action, target string) {
 		s.renamePaneKey(target)
 		return
 	case "rerun", "unlock": // the menu's "Re-run auto-name" / "Unlock & auto-name"
-		run := s.renameNow
+		run := s.rerunName // like `a`
 		if action == "unlock" {
 			run = s.unlockRename
 		}
@@ -738,8 +739,8 @@ func (s *Sidebar) menuAction(action, target string) {
 	}
 }
 
-// renamePaneKey is prefix+.: rename the current pane inline. A pane with
-// no row of its own (its window has one user pane) gets tmux's prompt.
+// renamePaneKey is prefix+.: rename the current pane inline, on its own
+// line (a single pane's too). In a zoomed window, tmux's prompt.
 func (s *Sidebar) renamePaneKey(target string) {
 	p := s.snap.Pane(target)
 	if p == nil || p.Role != "" {
@@ -751,8 +752,10 @@ func (s *Sidebar) renamePaneKey(target string) {
 			return
 		}
 	}
-	// Selecting the sidebar would unzoom the window: tmux's prompt instead.
-	if w := s.snap.Window(p.Window); len(s.snap.UserPanes(p.Window)) >= 2 && (w == nil || !w.Zoomed) {
+	// Selecting the sidebar would unzoom the window, and a pane with no
+	// line of its own (compact view, an idle unnamed lone shell) has no
+	// place to edit in: tmux's prompt instead.
+	if w := s.snap.Window(p.Window); (w == nil || !w.Zoomed) && s.paneShown(target) {
 		s.enterKbd()
 		s.startEditPane(target, true)
 		return
@@ -763,6 +766,20 @@ func (s *Sidebar) renamePaneKey(target string) {
 	}
 	s.tm.Run("command-prompt -b -t " + tmux.Quote(c) + " -I " + tmux.Quote(tmux.EscapeFormat(PaneName(*p, nil, s.home))) +
 		" -p '(rename-pane)' " + tmux.Quote(renamePaneTmpl(target)))
+}
+
+// paneShown reports whether pane has a line of its own in the expanded
+// list (an edit expands the sidebar), so it can be renamed inline.
+func (s *Sidebar) paneShown(pane string) bool {
+	v := s.view()
+	v.Width = max(v.Width, ui.ExpandedWidth)
+	v.Search = nil
+	for _, l := range ui.Layout(v).Content {
+		if l.Hit.IsPane() && s.hitID(l.Hit) == pane {
+			return true
+		}
+	}
+	return false
 }
 
 // promptRenameWindow renames win with tmux's prompt (the window is zoomed).
@@ -882,6 +899,13 @@ func (s *Sidebar) endEdit(commit bool) {
 				"set -p -t "+pane+" @pane_name_locked 1",
 			)
 			s.actErr(err, "renamed "+pane+" “"+name+"”")
+			if err == nil && s.cfg.JobOn(jobs.WindowNaming) {
+				// The window is a summary of its panes: it follows (a
+				// locked window name stays; one pane's name, no call).
+				if p := s.snap.Pane(pane); p != nil {
+					s.runBackground("name", "--window", p.Window)
+				}
+			}
 		default:
 			_, err := s.tm.Run(
 				"rename-window -t "+win+" -- "+tmux.Quote(tmux.EscapeFormat(name)),

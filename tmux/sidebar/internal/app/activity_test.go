@@ -114,7 +114,7 @@ func TestRenameNow(t *testing.T) {
 	s.kbd, s.curWin, s.curPane = true, "@2", "%3"
 	s.onKey(ui.Key{Rune: 'R'})
 	c := strings.Join(cmds(s).cmds, "\n")
-	if !hasArgs(c, "name", "--pane", "%3", "--pane-only", "--force") || strings.Contains(c, "@pane_name_input") {
+	if !hasArgs(c, "name", "--pane", "%3", "--force") || strings.Contains(c, "--pane-only") || strings.Contains(c, "@pane_name_input") {
 		t.Errorf("R on an unlocked shell pane:\n%s", c)
 	}
 	cmds(s).reset()
@@ -136,13 +136,23 @@ func TestRenameNow(t *testing.T) {
 	// U also forgets the input hash behind the hand-made name: the next
 	// naming calls the model once even with nothing new.
 	if !strings.Contains(c, "set -pu -t %3 @pane_name_locked") || !strings.Contains(c, "set -pu -t %3 @pane_name_input") ||
-		!hasArgs(c, "@pane_name_input", "name", "--pane", "%3", "--pane-only", "--force") {
+		!hasArgs(c, "@pane_name_input", "name", "--pane", "%3", "--force") {
 		t.Errorf("U on a locked pane:\n%s", c)
 	}
 	cmds(s).reset()
+	// The menu's "Re-run auto-name" is `a`: on a one-pane window's header
+	// it names the window alone (its pane's name), forgetting its input.
 	s.menuAction("rerun", "@1")
-	if c := strings.Join(cmds(s).cmds, "\n"); !hasArgs(c, "name", "--window", "@1", "--claude-pane", "%1", "--force") || strings.Contains(c, "--pane-only") {
-		t.Errorf("menu rerun on a one-pane Claude window:\n%s", c)
+	if c := strings.Join(cmds(s).cmds, "\n"); !strings.Contains(c, "set -wu -t @1 @name_input") ||
+		!hasArgs(c, "name", "--window", "@1", "--force") || strings.Contains(c, "--claude-pane") || strings.Contains(c, "@pane_name") {
+		t.Errorf("menu rerun on a one-pane Claude window's header:\n%s", c)
+	}
+	// ...and on its pane line, the pane alone (the window follows).
+	cmds(s).reset()
+	s.menuAction("rerun", "%1")
+	if c := strings.Join(cmds(s).cmds, "\n"); !strings.Contains(c, "set -pu -t %1 @pane_name_input") || strings.Contains(c, "@name_input") ||
+		!hasArgs(c, "name", "--window", "@1", "--claude-pane", "%1", "--pane-only", "--force") {
+		t.Errorf("menu rerun on a one-pane Claude window's pane:\n%s", c)
 	}
 }
 

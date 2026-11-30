@@ -177,8 +177,8 @@ func TestRefreshPick(t *testing.T) {
 	delete(byPane, "%3")
 	snap.Panes[2].NameLocked = false
 	// No Claude now: @2 needs 5 new commands across panes (it has 2), @1 has 6.
-	// @1 has one pane: one call names it and the window.
-	if got := first(RefreshPick(snap, byPane, c)); got != "--pane %1 --refresh" {
+	// A window is renewed as a summary of its panes, a single pane's too.
+	if got := first(RefreshPick(snap, byPane, c)); got != "--window @1 --refresh" {
 		t.Errorf("shell windows %q", got)
 	}
 }
@@ -211,17 +211,17 @@ func TestRefreshPickChecked(t *testing.T) {
 		PromptAt: func(Pane) time.Time { return time.Time{} },
 	}
 	picks := RefreshPick(snap, nil, c)
-	if len(picks) != 2 || first(picks) != "--pane %1 --refresh" || strings.Join(picks[1], " ") != "--pane %2 --refresh" {
+	if len(picks) != 2 || first(picks) != "--window @1 --refresh" || strings.Join(picks[1], " ") != "--window @2 --refresh" {
 		t.Fatalf("minute 1: %v", picks)
 	}
 	// The namer found @1 unchanged and set @name_checked.
 	snap.Windows[0].CheckedAt = now.Unix()
 	c.Now = now.Add(time.Minute)
-	if got := first(RefreshPick(snap, nil, c)); got != "--pane %2 --refresh" {
+	if got := first(RefreshPick(snap, nil, c)); got != "--window @2 --refresh" {
 		t.Errorf("minute 2: %q, want @2", got)
 	}
 	c.Now = now.Add(31 * time.Minute)
-	if got := first(RefreshPick(snap, nil, c)); got != "--pane %1 --refresh" {
+	if got := first(RefreshPick(snap, nil, c)); got != "--window @1 --refresh" {
 		t.Errorf("an interval later: %q, want @1 again", got)
 	}
 }

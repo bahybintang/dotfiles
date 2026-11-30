@@ -159,6 +159,42 @@ func Gather(panes []PaneInfo, logs map[string][]LogEntry, prompts map[string]Pro
 	return in
 }
 
+// SummaryInput is what a window is named from: its user panes' names
+// (names[pane id]), active pane first, empty ones skipped and each name
+// once, and their folders. Empty when no pane has a name.
+func SummaryInput(panes []PaneInfo, names map[string]string, folder func(string) (string, string)) Input {
+	var users []PaneInfo
+	for _, p := range panes {
+		if !p.Sidebar {
+			users = append(users, p)
+		}
+	}
+	sort.SliceStable(users, func(i, j int) bool { return users[i].Active && !users[j].Active })
+	var in Input
+	seen, seenF := map[string]bool{}, map[string]bool{}
+	for _, p := range users {
+		if n := strings.TrimSpace(names[p.ID]); n != "" && !seen[n] {
+			seen[n] = true
+			in.PaneNames = append(in.PaneNames, n)
+		}
+	}
+	if len(in.PaneNames) == 0 {
+		return Input{}
+	}
+	for _, p := range users {
+		if l, _ := folder(p.Path); l != "" && !seenF[l] {
+			seenF[l] = true
+			in.Folders = append(in.Folders, l)
+		}
+	}
+	_, in.Key = folder(users[0].Path)
+	return in
+}
+
+// WindowName is a pane's name as a window's: a Claude pane's
+// "claude: <task>" label without its prefix.
+func WindowName(pane string) string { return strings.TrimPrefix(pane, PaneLabel("")) }
+
 // PaneInput is the input to name one Claude pane from: its own prompts,
 // its session's title and latest prompt, and its folder. Empty when the pane has no current prompt.
 func PaneInput(panes []PaneInfo, pane string, prompts map[string]PromptEntry, folder func(string) (string, string)) Input {

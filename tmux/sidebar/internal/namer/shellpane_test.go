@@ -84,6 +84,7 @@ func (f *fakeDeps) deps() deps {
 		refresh:   func() {},
 		unchanged: func(target string) { f.same = append(f.same, target) },
 		checked:   func(target string) { f.check = append(f.check, target) },
+		note:      func(string, string) {},
 	}
 }
 
@@ -95,30 +96,32 @@ func shellRun(panes []PaneInfo, logs map[string][]LogEntry, spane string) *run {
 
 var twoCmds = []LogEntry{{Time: 1, Cmd: "cd ~/.dotfiles"}, {Time: 2, Cmd: "git status"}}
 
-// A single-pane window: one model call names the window and the pane.
-func TestSinglePaneWindowOneCall(t *testing.T) {
+// A single-pane window: the pane is named from its own commands and the
+// window takes the pane's name, no second call; a Claude pane's window
+// drops the "claude: " prefix.
+func TestSinglePaneWindowCopiesPane(t *testing.T) {
 	panes := []PaneInfo{{ID: "%1", Active: true, Cmd: "zsh", Path: "/h/dotfiles"}, {ID: "%9", Sidebar: true, Cmd: "tmux-sidebar"}}
 	r := shellRun(panes, map[string][]LogEntry{"%1": twoCmds}, "%1")
 	f := &fakeDeps{result: Result{Name: "dotfiles git review", Provider: "claude"}}
 	r.exec(f.deps())
-	if len(f.calls) != 1 || f.calls[0] != "@1" {
-		t.Fatalf("calls %v, want one for the window", f.calls)
+	if strings.Join(f.calls, ",") != "%1" {
+		t.Fatalf("calls %v, want one for the pane", f.calls)
 	}
-	if f.window == nil || f.window.Name != "dotfiles git review" || f.shell["%1"].Name != "dotfiles git review" || f.shell["%1"].Fallback {
+	if f.window == nil || f.window.Name != "dotfiles git review" || f.window.Provider != "pane" || f.shell["%1"].Name != "dotfiles git review" {
 		t.Errorf("window %+v pane %+v", f.window, f.shell)
 	}
-	// Window already named by a model for this folder: the pane copies it.
-	r = shellRun(panes, map[string][]LogEntry{"%1": twoCmds}, "%1")
-	r.nameKey, r.winName = "/h/dotfiles", "dotfiles git review"
-	f = &fakeDeps{result: Result{Name: "x", Provider: "claude"}}
+	cpanes := []PaneInfo{{ID: "%1", Active: true, Cmd: "claude", Claude: true, Path: "/h/api"}, {ID: "%9", Sidebar: true}}
+	r = &run{win: "@1", winTarget: true, cpane: "%1", autoWin: true, autoPane: true, panes: cpanes, opts: map[string]PaneOpts{},
+		logs: map[string][]LogEntry{}, prompts: map[string]PromptEntry{"%1": {Text: "fix the login bug"}}, folder: testFolder}
+	f = &fakeDeps{result: Result{Name: "login bug fix", Provider: "claude"}}
 	r.exec(f.deps())
-	if len(f.calls) != 0 || f.shell["%1"].Name != "dotfiles git review" || f.window != nil {
-		t.Errorf("copy: calls %v shell %+v window %+v", f.calls, f.shell, f.window)
+	if strings.Join(f.calls, ",") != "%1" || f.claude["%1"] != "login bug fix" || f.window == nil || f.window.Name != "login bug fix" {
+		t.Errorf("claude: calls %v pane %v window %+v", f.calls, f.claude, f.window)
 	}
 }
 
-// A multi-pane window with a Claude pane: each shell pane trigger names
-// that pane alone, from its own commands; the window is left to Claude.
+// A multi-pane window: a shell pane trigger names that pane from its own
+// commands, and the window is renewed as a summary of the pane names.
 func TestShellPaneInMultiPaneWindow(t *testing.T) {
 	panes := []PaneInfo{
 		{ID: "%1", Cmd: "2.1.0", Path: "/h/api", Active: true},
@@ -128,30 +131,25 @@ func TestShellPaneInMultiPaneWindow(t *testing.T) {
 	logs := map[string][]LogEntry{"%2": twoCmds, "%3": {{Time: 5, Cmd: "kubectl version --client"}, {Time: 6, Cmd: "kubectl get ns"}}}
 	r := shellRun(panes, logs, "%3")
 	r.hasClaude = true
+	r.opts["%1"] = PaneOpts{Name: "claude: api tests"}
 	f := &fakeDeps{result: Result{Name: "kubectl checks", Provider: "claude"}}
 	r.exec(f.deps())
-	if len(f.calls) != 1 || f.calls[0] != "%3" || f.window != nil || f.shell["%3"].Name != "kubectl checks" {
+	if strings.Join(f.calls, ",") != "%3,@1" || f.shell["%3"].Name != "kubectl checks" {
 		t.Fatalf("calls %v window %+v shell %+v", f.calls, f.window, f.shell)
 	}
 	if got := strings.Join(f.inputs["%3"].Commands, "|"); got != "kubectl version --client|kubectl get ns" {
 		t.Errorf("pane input %q", got)
 	}
-	// A shell-only multi-pane window: the window keeps its own rules, so
-	// a trigger may name both, each from its own input (two calls).
-	r = shellRun(panes[1:], logs, "%2")
-	f = &fakeDeps{result: Result{Name: "n", Provider: "claude"}}
-	r.exec(f.deps())
-	if strings.Join(f.calls, ",") != "%2,@1" || len(f.inputs["@1"].Commands) != 4 || len(f.inputs["%2"].Commands) != 2 {
-		t.Errorf("calls %v inputs %+v", f.calls, f.inputs)
+	if got := strings.Join(f.inputs["@1"].PaneNames, "|"); got != "claude: api tests|kubectl checks" || len(f.inputs["@1"].Commands) != 0 {
+		t.Errorf("window input %+v", f.inputs["@1"])
 	}
-	// ...and once the window is model-named for its folder, only the pane.
-	r = shellRun(panes[1:], logs, "%3")
-	r.nameKey = "/h/dotfiles" // the active pane's folder (first user pane)
-	r.panes[0].Active = true
+	// A locked window: only the pane.
+	r = shellRun(panes[1:], logs, "%2")
+	r.locked = true
 	f = &fakeDeps{result: Result{Name: "n", Provider: "claude"}}
 	r.exec(f.deps())
-	if strings.Join(f.calls, ",") != "%3" {
-		t.Errorf("window re-derived: calls %v", f.calls)
+	if strings.Join(f.calls, ",") != "%2" || f.window != nil {
+		t.Errorf("locked window: calls %v window %+v", f.calls, f.window)
 	}
 }
 
@@ -175,7 +173,7 @@ func TestShellPaneSkips(t *testing.T) {
 	for _, c := range cases {
 		for _, force := range []bool{false, true} {
 			r := shellRun(panes, logs, "%2")
-			r.nameKey, r.winName = "/h/dotfiles", "w" // the window needs nothing
+			r.locked = true // the window needs nothing
 			r.opts["%2"] = c.o
 			r.force, r.paneOnly = force, force // the menu's "Re-run auto-name"
 			f := &fakeDeps{result: Result{Name: "n", Provider: "claude"}}
@@ -191,7 +189,7 @@ func TestShellPaneSkips(t *testing.T) {
 	}
 	// A fallback name from the same input: no model name yet, so it tries.
 	r := shellRun(panes, logs, "%2")
-	r.nameKey, r.winName = "/h/dotfiles", "w"
+	r.locked = true
 	r.opts["%2"] = PaneOpts{Name: "dotfiles", Fallback: true, Key: "/h/dotfiles", Input: hash}
 	f := &fakeDeps{result: Result{Name: "dotfiles", Provider: "local", Fallback: true}}
 	r.exec(f.deps())
@@ -206,10 +204,14 @@ func TestShellPaneSkips(t *testing.T) {
 func TestUnchangedNeverCalls(t *testing.T) {
 	panes := []PaneInfo{{ID: "%1", Cmd: "zsh", Path: "/h/dotfiles"}, {ID: "%2", Cmd: "zsh", Path: "/h"}}
 	logs := map[string][]LogEntry{"%1": twoCmds}
-	base := shellRun(panes, logs, "")
-	whash := inputHash(base.windowInput())
+	named := func(r *run) *run {
+		r.winTarget = true
+		r.opts["%1"], r.opts["%2"] = PaneOpts{Name: "dotfiles git"}, PaneOpts{Name: "home shell"}
+		return r
+	}
+	whash := inputHash(named(shellRun(panes, logs, "")).windowInput())
 	for _, mode := range []string{"auto", "force", "refresh"} {
-		r := shellRun(panes, logs, "")
+		r := named(shellRun(panes, logs, ""))
 		r.auto, r.force, r.refresh = mode == "auto", mode == "force", mode == "refresh"
 		r.lastInput, r.winName, r.nameKey = whash, "dotfiles work", "/other" // folder "changed", input not
 		f := &fakeDeps{result: Result{Name: "n", Provider: "claude"}}
@@ -234,7 +236,7 @@ func TestUnchangedNeverCalls(t *testing.T) {
 	prompts["%1"] = PromptEntry{Text: "now the logout bug"}
 	f = &fakeDeps{result: Result{Name: "logout bug", Provider: "claude"}}
 	r.exec(f.deps())
-	if strings.Join(f.calls, ",") != "%1" || f.claude["%1"] != "logout bug" {
+	if strings.Join(f.calls, ",") != "%1,@1" || f.claude["%1"] != "logout bug" {
 		t.Errorf("new prompt: calls %v %v", f.calls, f.claude)
 	}
 }
@@ -418,6 +420,7 @@ func TestRefresh(t *testing.T) {
 	}
 	// A window: refreshed on new input even for the same folder, not when locked.
 	r = shellRun(panes, logs, "")
+	r.winTarget, r.opts["%2"] = true, PaneOpts{Name: "dotfiles git"}
 	r.auto, r.refresh, r.nameKey, r.lastInput = false, true, "/h/dotfiles", "old"
 	f = &fakeDeps{result: Result{Name: "new", Provider: "claude"}}
 	r.exec(f.deps())
@@ -474,6 +477,7 @@ func TestFallbackKeepsModelName(t *testing.T) {
 	}
 	// The window, on a refresh.
 	r := shellRun(panes, logs, "")
+	r.winTarget, r.opts["%2"], r.opts["%3"] = true, PaneOpts{Name: "dotfiles git"}, PaneOpts{Name: "home shell"}
 	r.auto, r.refresh, r.nameKey, r.winName, r.lastInput = false, true, "/h/dotfiles", "model window", "old"
 	f := &fakeDeps{result: fb}
 	r.exec(f.deps())
@@ -506,7 +510,7 @@ func TestRefreshUnchangedChecked(t *testing.T) {
 	logs := map[string][]LogEntry{"%2": twoCmds}
 	hash := inputHash(ShellPaneInput(panes, "%2", logs, testFolder))
 	r := shellRun(panes, logs, "%2")
-	r.auto, r.refresh, r.paneOnly = false, true, true
+	r.auto, r.refresh, r.paneOnly, r.locked = false, true, true, true // the window needs nothing
 	r.opts["%2"] = PaneOpts{Name: "old", Key: "/h/dotfiles", Input: hash}
 	f := &fakeDeps{result: Result{Name: "new", Provider: "claude"}}
 	if code := r.exec(f.deps()); code != ExitNoCall || len(f.calls) != 0 || strings.Join(f.check, ",") != "%2" {

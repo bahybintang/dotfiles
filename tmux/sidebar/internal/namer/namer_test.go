@@ -289,3 +289,36 @@ func TestPaneInput(t *testing.T) {
 		t.Error("PaneLabel")
 	}
 }
+
+// A window's input is a summary of its panes' names: active pane first,
+// empty names skipped, each name once; the model sees the names, the
+// local fallback takes the first (without "claude: ").
+func TestSummaryInput(t *testing.T) {
+	panes := []PaneInfo{
+		{ID: "%1", Path: "/h/dotfiles"},
+		{ID: "%2", Path: "/h/infra", Active: true},
+		{ID: "%3", Path: "/h/dotfiles"},
+		{ID: "%4", Path: "/h"},
+		{ID: "%9", Sidebar: true},
+	}
+	names := map[string]string{"%1": "dotfiles git", "%2": "claude: eks upgrade", "%3": "dotfiles git", "%9": "sidebar"}
+	in := SummaryInput(panes, names, testFolder)
+	if got := strings.Join(in.PaneNames, "|"); got != "claude: eks upgrade|dotfiles git" {
+		t.Errorf("names %q", got)
+	}
+	if in.Key != "/h/infra" || len(in.Folders) != 3 || in.Folders[0] != "infra" {
+		t.Errorf("key %q folders %v", in.Key, in.Folders)
+	}
+	if txt := in.Text(); !strings.Contains(txt, "- claude: eks upgrade\n- dotfiles git\n") || strings.Contains(txt, "$ ") {
+		t.Errorf("text:\n%s", txt)
+	}
+	if got, _ := (localNamer{}).Name(context.Background(), in); got != "eks upgrade" {
+		t.Errorf("local %q", got)
+	}
+	if !SummaryInput(panes, map[string]string{}, testFolder).Empty() {
+		t.Error("no names: not empty")
+	}
+	if WindowName("claude: login bug") != "login bug" || WindowName("dotfiles git") != "dotfiles git" {
+		t.Error("WindowName")
+	}
+}

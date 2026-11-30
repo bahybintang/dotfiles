@@ -65,6 +65,7 @@ func TestPromptsTargetActingClient(t *testing.T) {
 	s := testSidebar(ui.ExpandedWidth)
 	defer stop(s)
 	twoClients(s)
+	s.snap.Window("@3").Zoomed = true // %4's window: tmux's prompt, not inline
 	s.onMessage("msg rename-pane %4 /dev/ttys2")
 	if cmds(s).hasPrefix("command-prompt -b -t '/dev/ttys2' ") == "" {
 		t.Errorf("named client: %v", cmds(s).cmds)

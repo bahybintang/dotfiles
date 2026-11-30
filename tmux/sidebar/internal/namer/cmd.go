@@ -25,10 +25,12 @@ const usage = "usage: tmux-sidebar name (--window @N | --pane %N) [--claude-pane
 // Main is `tmux-sidebar name`. It runs in the foreground; callers (Claude
 // hooks, the zsh logger, the sidebar menu) start it in the background.
 //
+//	--window @N  the window is a target: renamed as a summary of its
+//	         panes' names (a single pane's name copied, no call)
 //	--pane %N  the pane that asked (the zsh logger): a shell pane is named
 //	         (@pane_name) from its own recent commands and folder, unless
-//	         @pane_name_locked; in a single-pane window one model call
-//	         names the pane and the window
+//	         @pane_name_locked. A pane name this run changes renews the
+//	         window's summary too, whatever the flags (unless locked)
 //	--force  a manual trigger (R, the menu): name even if named for this
 //	         folder already, and say why when nothing is called. Never a
 //	         locked (hand-made) name: only the menu's "Unlock & auto-name"
@@ -38,7 +40,8 @@ const usage = "usage: tmux-sidebar name (--window @N | --pane %N) [--claude-pane
 //	--print  print the name and the providers tried; change nothing
 //	--claude-pane %N  also name that pane ("claude: <task>", @pane_name)
 //	         from its own prompt, unless @pane_name_locked
-//	--pane-only  leave the window's name alone
+//	--pane-only  the window is not a target itself (it still follows a
+//	         pane name this run changed)
 //	--refresh  the sidebar's periodic refresh: rename what changed since it
 //	         was named, even for the same folder, unless the input is the
 //	         same; never a locked name
@@ -88,6 +91,7 @@ func Main(args []string) int {
 		fmt.Fprintln(os.Stderr, usage)
 		return 2
 	}
+	winTarget := win != "" // --window given: the window is a target
 	if win == "" {
 		w, err := tmux.Run("display-message", "-p", "-t", pane, "#{window_id}")
 		if err != nil || w == "" {
@@ -125,7 +129,7 @@ func Main(args []string) int {
 		cfg := settings.Load()
 		autoWin, autoPane, describe = cfg.JobOn(jobs.WindowNaming), cfg.JobOn(jobs.PaneNaming), cfg.JobOn(jobs.PaneDescribe)
 	}
-	r := run{win: win, cpane: cpane, spane: pane, force: force, auto: auto, paneOnly: paneOnly, waited: waited, refresh: refresh,
+	r := run{win: win, winTarget: winTarget, cpane: cpane, spane: pane, force: force, auto: auto, paneOnly: paneOnly, waited: waited, refresh: refresh,
 		autoWin: autoWin, autoPane: autoPane,
 		locked: opt[0] == "1", nameKey: opt[1], fallback: opt[2] == "1", lastInput: opt[3], winName: opt[7], describe: describe,
 		opts: map[string]PaneOpts{}, logs: map[string][]LogEntry{}, prompts: map[string]PromptEntry{}}
@@ -225,6 +229,7 @@ func Main(args []string) int {
 			}
 		},
 		checked:   markChecked,
+		note:      LogActivity,
 		setWindow: func(res Result, key, hash string) { apply(win, res, key, hash) },
 		setInput:  func(hash string) { tmux.Run("set", "-w", "-t", win, "@name_input", hash) },
 		setShell:  applyShellPane,
@@ -265,17 +270,18 @@ type PaneOpts struct {
 
 // run is one namer invocation, after tmux and the state files were read.
 type run struct {
-	win      string
-	cpane    string // --claude-pane: a Claude pane to name from its prompt
-	spane    string // --pane: the pane that asked; a shell pane is named from its own commands
-	force    bool
-	auto     bool
-	paneOnly bool
-	refresh  bool // --refresh: rename on new input only, whatever the folder
-	waited   bool // another run held the window's lock first
-	autoWin  bool // settings: auto-name windows (and Claude panes)
-	autoPane bool // settings: auto-name shell panes
-	describe bool // settings: pane_describe, ask for desc + keywords
+	win       string
+	cpane     string // --claude-pane: a Claude pane to name from its prompt
+	spane     string // --pane: the pane that asked; a shell pane is named from its own commands
+	force     bool
+	auto      bool
+	paneOnly  bool
+	winTarget bool // --window: the window is a target, not only a pane's
+	refresh   bool // --refresh: rename on new input only, whatever the folder
+	waited    bool // another run held the window's lock first
+	autoWin   bool // settings: auto-name windows (and Claude panes)
+	autoPane  bool // settings: auto-name shell panes
+	describe  bool // settings: pane_describe, ask for desc + keywords
 
 	// The window's options.
 	locked    bool
@@ -309,13 +315,45 @@ type deps struct {
 	// (@name_checked / @pane_name_checked), so it is not due again for
 	// another interval.
 	checked func(target string)
+	// note logs an activity line (a window that took its pane's name
+	// made no model call, so the chain logged nothing).
+	note func(glyph, text string)
 }
 
+// windowInput is what the window is named from: a summary of its panes'
+// names (SummaryInput). With shell pane naming off, shell panes have no
+// names, so a window none of whose panes is named falls back to the
+// panes' own context (Gather), as before panes had names.
 func (r *run) windowInput() Input {
-	in := Gather(r.panes, r.logs, r.prompts, r.folder)
-	in.ClaudeName = r.claudeName
+	names := map[string]string{}
+	for id, o := range r.opts {
+		names[id] = o.Name
+	}
+	in := SummaryInput(r.panes, names, r.folder)
+	if in.Empty() && !r.autoPane {
+		in = Gather(r.panes, r.logs, r.prompts, r.folder)
+		in.ClaudeName = r.claudeName
+	}
 	in.Describe = r.describe
 	return in
+}
+
+// users are the window's user panes.
+func (r *run) users() []PaneInfo {
+	var out []PaneInfo
+	for _, p := range r.panes {
+		if !p.Sidebar {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// setPaneName records a pane name this run set, for the window's summary.
+func (r *run) setPaneName(pane, name string, fallback bool) {
+	o := r.opts[pane]
+	o.Name, o.Fallback = name, fallback
+	r.opts[pane] = o
 }
 
 // shellInput is the input to name the --pane shell pane from, empty when
@@ -341,21 +379,14 @@ func (r *run) shellInput() (in Input, unchanged bool) {
 	return sin, false
 }
 
-// onlyUser reports whether pane is the window's only user pane: then the
-// window's name and the pane's are one name.
-func (r *run) onlyUser(pane string) bool {
-	n, found := 0, false
-	for _, p := range r.panes {
-		if !p.Sidebar {
-			n++
-			found = found || p.ID == pane
-		}
-	}
-	return n == 1 && found
-}
-
-// exec decides which names this run sets and sets them, with at most one
-// model call per name and one call for a single-pane window's two names.
+// exec decides which names this run sets and sets them. Window and pane
+// names are separate (SPEC §5): each pane is named from its own input,
+// with at most one model call each, and the window is a summary of its
+// panes' names, renewed when this run changed a pane's name or the window
+// is the target (--window without --pane-only). A window with one user
+// pane takes that pane's name, no call; with several, one call summarises
+// their names, skipped when they are the names it was last made from.
+// A locked name, window or pane, is never replaced, --force included.
 func (r *run) exec(d deps) int {
 	called := false
 	name := d.name
@@ -375,19 +406,28 @@ func (r *run) exec(d deps) int {
 		}
 		return false
 	}
-	in := r.windowInput()
-	var pin Input
+	refresh, paneChanged := false, false
+	// A Claude pane, from its own prompt.
 	if r.cpane != "" && !r.opts[r.cpane].Locked && (r.autoWin || r.force) {
-		pin = PaneInput(r.panes, r.cpane, r.prompts, r.folder)
+		pin := PaneInput(r.panes, r.cpane, r.prompts, r.folder)
 		pin.Describe = r.describe
-		if pin.Prompt != "" && r.opts[r.cpane].Input == inputHash(pin) && r.opts[r.cpane].Name != "" {
-			pin = Input{} // named by a model from this very prompt
-			d.unchanged(r.cpane)
+		switch {
+		case pin.Prompt == "":
+		case r.opts[r.cpane].Input == inputHash(pin) && r.opts[r.cpane].Name != "":
+			d.unchanged(r.cpane) // named by a model from this very prompt
 			if r.refresh {
 				d.checked(r.cpane)
 			}
+		default:
+			if res := d.name(r.cpane, pin); res.Name != "" && !res.Fallback {
+				d.setClaude(r.cpane, res, inputHash(pin))
+				d.markNamed(r.cpane)
+				r.setPaneName(r.cpane, PaneLabel(res.Name), false)
+				refresh, paneChanged = true, true
+			}
 		}
 	}
+	// A shell pane, from its own commands.
 	sin, same := r.shellInput()
 	if same {
 		d.unchanged(r.spane)
@@ -395,102 +435,25 @@ func (r *run) exec(d deps) int {
 			d.checked(r.spane)
 		}
 	}
-	// A locked (hand-made) name is never replaced, --force included.
-	nameWindow := !r.locked && !r.paneOnly && (r.autoWin || r.force)
-	if r.auto && !r.force {
-		if r.hasClaude {
-			nameWindow = false // Claude windows are named from the prompt, by the hook
-		}
-		if r.nameKey != "" && r.nameKey == in.Key && !r.fallback {
-			nameWindow = false // named by a model already, and the folder has not changed
-		}
-	}
-	hash := inputHash(in)
-	if r.refresh && !r.force {
-		// Due by the clock: only new input counts, the folder may be the same.
-		nameWindow = !r.locked && !r.paneOnly && r.autoWin
-	}
-	if in.Empty() {
-		nameWindow = false // nothing to name from
-	}
-	if nameWindow && hash == r.lastInput && !r.fallback && r.winName != "" {
-		// Named by a model from this very input (the run we waited for,
-		// or any earlier one): no model call, --force included.
-		nameWindow = false
-		d.unchanged(r.win)
-		if r.refresh {
-			d.checked(r.win)
-		}
-		if pin.Prompt != "" && in.PromptPane == r.cpane && r.opts[r.cpane].Name == "" {
-			// The window was named from this pane's very prompt: the pane
-			// takes that name too, no call.
-			d.setClaude(r.cpane, Result{Name: r.winName, Provider: "window"}, inputHash(pin))
-			pin = Input{}
+	if !sin.Empty() {
+		o := r.opts[r.spane]
+		if res := d.name(r.spane, sin); !keep(r.spane, res, o.Name != "" && !o.Fallback) {
+			d.setShell(r.spane, res, sin.Key, inputHash(sin))
+			if res.Name != "" {
+				r.setPaneName(r.spane, res.Name, res.Fallback)
+				refresh, paneChanged = true, true
+			}
 		}
 	}
-	if nameWindow && !r.force && hash == r.lastInput && !r.fallback && pin.Prompt != "" && in.PromptPane != r.cpane {
-		nameWindow = false // the window's own input is unchanged: only the pane is new
-	}
-	refresh := false
-	if pin.Prompt != "" && (!nameWindow || in.PromptPane != r.cpane) {
-		if res := d.name(r.cpane, pin); res.Name != "" && !res.Fallback {
-			d.setClaude(r.cpane, res, inputHash(pin))
-			d.markNamed(r.cpane)
+	// The window: a summary of its panes. --force forces it only when it
+	// is the target. With shell pane naming off, the zsh trigger names it
+	// from the panes' own context, as before panes had names.
+	target := r.winTarget && !r.paneOnly
+	rawTrigger := r.spane != "" && !r.autoPane && !r.paneOnly
+	if !r.locked && (r.autoWin || (r.force && target)) && (paneChanged || target || rawTrigger) {
+		if r.nameWindow(d, keep, target) {
 			refresh = true
 		}
-	}
-	// A single-pane window: the pane takes the window's name. Named by a
-	// model for this folder already: copy it, no call. Being named now:
-	// one call below sets both.
-	shared := false
-	if !sin.Empty() && r.onlyUser(r.spane) {
-		switch {
-		case nameWindow:
-			shared = true
-		case !r.force && !r.locked && !r.fallback && r.winName != "" && r.nameKey == sin.Key:
-			d.setShell(r.spane, Result{Name: r.winName, Provider: "window"}, sin.Key, inputHash(sin))
-			refresh = true
-			sin = Input{}
-		}
-	}
-	paneNamed := func() bool { o := r.opts[r.spane]; return o.Name != "" && !o.Fallback }
-	if !sin.Empty() && !shared {
-		if res := d.name(r.spane, sin); !keep(r.spane, res, paneNamed()) {
-			d.setShell(r.spane, res, sin.Key, inputHash(sin))
-			refresh = refresh || res.Name != ""
-		}
-	}
-	if nameWindow {
-		res := d.name(r.win, in)
-		if res.Name == "" {
-			d.setInput(hash)
-			if shared {
-				d.setShell(r.spane, res, sin.Key, inputHash(sin))
-			}
-			if refresh {
-				d.refresh()
-			}
-			return 1
-		}
-		if shared && !keep(r.spane, res, paneNamed()) {
-			d.setShell(r.spane, res, sin.Key, inputHash(sin))
-		}
-		if keep(r.win, res, !r.fallback && r.nameKey != "" && r.winName != "") {
-			if refresh {
-				d.refresh()
-			}
-			return 0
-		}
-		d.setWindow(res, in.Key, hash)
-		if !res.Fallback && in.PromptPane != "" {
-			// Only a model name ends naming for this session; after a fallback
-			// the next prompt tries again.
-			d.markNamed(in.PromptPane)
-			if in.PromptPane == r.cpane && pin.Prompt != "" {
-				d.setClaude(r.cpane, res, inputHash(pin))
-			}
-		}
-		refresh = true
 	}
 	if refresh {
 		d.refresh()
@@ -499,6 +462,63 @@ func (r *run) exec(d deps) int {
 		return ExitNoCall
 	}
 	return 0
+}
+
+// nameWindow names the window from its panes; true when it set a name.
+// manual: the window itself was asked for, so an unchanged name is
+// reported (R) and recorded as checked (the refresh).
+func (r *run) nameWindow(d deps, keep func(string, Result, bool) bool, manual bool) bool {
+	modelNamed := !r.fallback && r.winName != ""
+	unchanged := func() {
+		if manual {
+			d.unchanged(r.win)
+			if r.refresh {
+				d.checked(r.win)
+			}
+		}
+	}
+	in := r.windowInput()
+	if in.Empty() {
+		return false // no pane has a name yet
+	}
+	if len(in.PaneNames) == 0 && r.auto && !r.force && (r.hasClaude || (r.nameKey != "" && r.nameKey == in.Key && !r.fallback)) {
+		// The zsh trigger on the panes' own context: Claude windows are
+		// named by the hook, and a model name for this folder stands.
+		return false
+	}
+	hash := inputHash(in)
+	if users := r.users(); len(users) == 1 && len(in.PaneNames) > 0 {
+		// One pane: nothing to summarise, the window takes its name.
+		o := r.opts[users[0].ID]
+		res := Result{Name: WindowName(o.Name), Provider: "pane", Fallback: o.Fallback}
+		if res.Name == r.winName && res.Fallback == r.fallback {
+			unchanged()
+			return false
+		}
+		if keep(r.win, res, modelNamed) {
+			return false
+		}
+		d.setWindow(res, in.Key, hash)
+		d.note(GlyphDone, "renamed "+r.win+" “"+res.Name+"” (pane)")
+		return true
+	}
+	if hash == r.lastInput && modelNamed {
+		unchanged() // made from these very names: no model call, --force included
+		return false
+	}
+	res := d.name(r.win, in)
+	if res.Name == "" {
+		d.setInput(hash)
+		return false
+	}
+	if keep(r.win, res, modelNamed && r.nameKey != "") {
+		return false
+	}
+	d.setWindow(res, in.Key, hash)
+	if !res.Fallback && in.PromptPane != "" {
+		d.markNamed(in.PromptPane) // the Gather fallback named it from a prompt
+	}
+	return true
 }
 
 // markChecked records when a refresh last looked at a window (@N) or pane

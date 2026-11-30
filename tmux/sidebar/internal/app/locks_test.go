@@ -19,10 +19,10 @@ func rPress(s *Sidebar, win, pane string, key rune) string {
 	return strings.Join(cmds(s).cmds, "\n")
 }
 
-// R targets the cursor's row: a pane of a multi-pane window names that
-// pane alone; a window header with several panes the window; a window
-// with one pane (its row is the pane's item) both names in one call. The
-// same in compact view and on a search result.
+// R targets the cursor's row, window and pane names being separate: a
+// window header names the window (a summary of its panes), a pane line
+// that pane, in a single-pane window too. The same in compact view and
+// on a search result.
 func TestRTargets(t *testing.T) {
 	for _, view := range []string{"normal", "compact", "search"} {
 		s := testSidebar(ui.ExpandedWidth)
@@ -40,13 +40,18 @@ func TestRTargets(t *testing.T) {
 			want      []string
 			not       string
 		}{
-			{"@2", "%3", []string{"name", "--pane", "%3", "--pane-only", "--force"}, "--window"},
+			{"@2", "%3", []string{"name", "--pane", "%3", "--force"}, "--window"},
 			{"@2", "", []string{"name", "--window", "@2", "--force"}, "--pane"},
-			{"@3", "", []string{"name", "--pane", "%4", "--force"}, "--pane-only"},
-			{"@1", "", []string{"name", "--window", "@1", "--claude-pane", "%1", "--force"}, "--pane-only"},
+			{"@3", "", []string{"name", "--window", "@3", "--force"}, "--pane"},
+			{"@3", "%4", []string{"name", "--pane", "%4", "--force"}, "--window"},
+			{"@1", "", []string{"name", "--window", "@1", "--force"}, "--claude-pane"},
+			{"@1", "%1", []string{"name", "--window", "@1", "--claude-pane", "%1", "--pane-only", "--force"}, "@name_input"},
 		} {
-			if view == "search" && (c.win != "@3" && c.pane != "%3") {
+			if view == "search" && c.win != "@3" && c.pane != "%3" {
 				continue // not a result
+			}
+			if view == "compact" && c.pane == "%4" {
+				continue // an idle unnamed lone shell: no line of its own in compact
 			}
 			var c0 string
 			if view == "search" {
@@ -90,20 +95,24 @@ func TestLockedRows(t *testing.T) {
 			t.Errorf("R on locked %s ran %s", c.win, got)
 		}
 	}
-	// A one-pane window locked but its pane not: R names the pane.
+	// A one-pane window locked but its pane not: R on the pane line names
+	// the pane, on the header nothing.
 	s.snap.Panes[4].NameLocked = false
-	if got := rPress(s, "@3", "", 'R'); !hasArgs(got, "--pane", "%4", "--force") {
-		t.Errorf("half-locked one-pane window: %s", got)
+	if got := rPress(s, "@3", "%4", 'R'); !hasArgs(got, "--pane", "%4", "--force") {
+		t.Errorf("half-locked one-pane window, pane line: %s", got)
 	}
+	if got := rPress(s, "@3", "", 'R'); strings.Contains(got, "name") {
+		t.Errorf("half-locked one-pane window, header: %s", got)
+	}
+	// U on the header unlocks the window alone, never its pane.
 	s.snap.Panes[4].NameLocked = true
 	got := rPress(s, "@3", "", 'U')
-	if !strings.Contains(got, "set -wu -t @3 @name_locked") || !strings.Contains(got, "set -pu -t %4 @pane_name_locked") ||
-		!strings.Contains(got, "set -wu -t @3 @name_input") || !strings.Contains(got, "set -pu -t %4 @pane_name_input") ||
-		!hasArgs(got, "name", "--pane", "%4", "--force") {
-		t.Errorf("U on a locked one-pane window:\n%s", got)
+	if !strings.Contains(got, "set -wu -t @3 @name_locked") || !strings.Contains(got, "set -wu -t @3 @name_input") ||
+		strings.Contains(got, "%4") || !hasArgs(got, "name", "--window", "@3", "--force") {
+		t.Errorf("U on a locked one-pane window's header:\n%s", got)
 	}
 	// U on an unlocked row: no unset, just a name run.
-	if got := rPress(s, "@2", "%2", 'U'); strings.Contains(got, "set -") || !hasArgs(got, "--pane", "%2", "--pane-only") {
+	if got := rPress(s, "@2", "%2", 'U'); strings.Contains(got, "set -") || !hasArgs(got, "--pane", "%2", "--force") {
 		t.Errorf("U on unlocked pane: %s", got)
 	}
 	// Menu labels by lock state.
@@ -358,7 +367,7 @@ func TestFocusCursor(t *testing.T) {
 	// Still in keyboard mode but the user moved on (another window).
 	activate("@1")
 	s.menuAction("focus", "")
-	if cur() != "@1/" {
+	if cur() != "@1/%1" { // a single pane's line, like any pane
 		t.Errorf("single-pane window: %s", cur())
 	}
 	// Left and back within the grace: where it was.
@@ -383,7 +392,7 @@ func TestFocusCursor(t *testing.T) {
 	s.kbdLeft = time.Now().Add(-3 * time.Second)
 	activate("@3")
 	s.menuAction("focus", "")
-	if cur() != "@3/" {
+	if cur() != "@3/%4" {
 		t.Errorf("late refocus @3: %s", cur())
 	}
 }

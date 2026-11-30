@@ -187,7 +187,7 @@ func TestScrollNotDegrade(t *testing.T) {
 		v.Rows = append(v.Rows, Row{ID: fmt.Sprintf("@%d", 100+i), Index: 20 + i, Name: "w", Panes: []PaneRow{{ID: "%x", Branch: "main"}, {ID: "%y"}}})
 	}
 	g = Layout(v)
-	if n := len(Nav(v)); n != 7+50*3 {
+	if n := len(Nav(v)); n != 10+50*3 {
 		t.Errorf("nav stops %d", n)
 	}
 	headers, infos := 0, 0
@@ -419,13 +419,14 @@ func TestSearchFilters(t *testing.T) {
 	if got := fmt.Sprint(Nav(v)); got != fmt.Sprint([]Hit{PaneHit(0, 2)}) {
 		t.Errorf("nav %s", got)
 	}
-	// A lone pane's branch or folder matches its window; all words must.
+	// A lone pane's branch or folder matches its window and the pane
+	// (two stops: the header and the pane's line); all words must.
 	v.Search.Query = []rune("master test")
-	if got := fmt.Sprint(Nav(v)); got != fmt.Sprint([]Hit{RowHit(1)}) {
+	if got := fmt.Sprint(Nav(v)); got != fmt.Sprint([]Hit{RowHit(1), PaneHit(1, 0)}) {
 		t.Errorf("branch match nav %s", got)
 	}
 	v.Search.Query = []rune("infra")
-	if got := fmt.Sprint(Nav(v)); got != fmt.Sprint([]Hit{RowHit(2)}) {
+	if got := fmt.Sprint(Nav(v)); got != fmt.Sprint([]Hit{RowHit(2), PaneHit(2, 0)}) {
 		t.Errorf("folder match nav %s", got)
 	}
 	v.Search.Query = []rune("nothing here")
@@ -435,14 +436,15 @@ func TestSearchFilters(t *testing.T) {
 	}
 	// An empty query shows everything, without the "+" row.
 	v.Search.Query = nil
-	if g := Layout(v); g.PlusY != -1 || len(Nav(v)) != 7 {
+	if g := Layout(v); g.PlusY != -1 || len(Nav(v)) != 10 {
 		t.Errorf("empty query: plus %d nav %v", g.PlusY, Nav(v))
 	}
 }
 
 func TestNavOrder(t *testing.T) {
 	v := sample(ExpandedWidth)
-	want := []Hit{RowHit(0), PaneHit(0, 0), PaneHit(0, 1), PaneHit(0, 2), RowHit(1), RowHit(2), RowHit(3)}
+	// A single pane's line is a stop of its own after its window's header.
+	want := []Hit{RowHit(0), PaneHit(0, 0), PaneHit(0, 1), PaneHit(0, 2), RowHit(1), PaneHit(1, 0), RowHit(2), PaneHit(2, 0), RowHit(3), PaneHit(3, 0)}
 	if got := Nav(v); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("nav %v", got)
 	}
@@ -460,8 +462,8 @@ func TestHitTest(t *testing.T) {
 	v := sample(ExpandedWidth)
 	cases := map[int]Hit{
 		1: search, 2: none, 3: RowHit(0), 4: PaneHit(0, 0), 5: PaneHit(0, 0), 6: none, 7: PaneHit(0, 1), 10: PaneHit(0, 1),
-		11: none, 12: PaneHit(0, 2), 14: PaneHit(0, 2), 15: none, 16: RowHit(1), 20: RowHit(1), 21: none,
-		22: RowHit(2), 23: RowHit(2), 25: RowHit(3), 29: plus, 30: none, 33: none,
+		11: none, 12: PaneHit(0, 2), 14: PaneHit(0, 2), 15: none, 16: RowHit(1), 20: PaneHit(1, 0), 21: none,
+		22: RowHit(2), 23: PaneHit(2, 0), 25: RowHit(3), 29: plus, 30: none, 33: none,
 	}
 	for y, want := range cases {
 		for _, x := range []int{0, 20, 39} {

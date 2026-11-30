@@ -19,7 +19,7 @@ import (
 const ClaudeTimeout = 10 * time.Second
 
 // SystemPrompt is the namer's instruction to the model.
-const SystemPrompt = `You label tmux windows. Read the task prompt or the shell commands and reply with ONLY a short label for the task: 2 to 4 lowercase words, at most 24 characters.
+const SystemPrompt = `You label tmux windows. Read the task prompt, the shell commands, or the names of the window's panes (then label what they have in common), and reply with ONLY a short label for the task: 2 to 4 lowercase words, at most 24 characters.
 Name the subject and the activity, not the tool: "tmux sidebar design", "payments pod debug", "eks upgrade plan", "thesis latency charts", "terraform vpc refactor".
 Prefer the project, service or component over generic words like "task", "work", "help", "code" or "terminal".
 Keep it short: the whole label, spaces included, must fit in 24 characters. Shorten names ("payments-api" becomes "payments") rather than exceed it.

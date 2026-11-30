@@ -36,6 +36,9 @@ func Register(p Provider) { registry[p.ID] = p }
 // Input is what a window is named from. Only command lines and folder
 // names are ever collected, never pane output.
 type Input struct {
+	// PaneNames are a window's pane names, active pane first: a window is
+	// a summary of its panes (SummaryInput). They win over everything.
+	PaneNames  []string
 	Prompt     string   // Claude task prompt; wins over commands
 	Title      string   // the transcript's latest ai-title, redacted; only with Prompt
 	LastPrompt string   // the transcript's latest last-prompt, redacted; only with Prompt
@@ -53,7 +56,7 @@ type Input struct {
 
 // Empty reports whether there is nothing to name from.
 func (in Input) Empty() bool {
-	return in.Prompt == "" && len(in.Commands) == 0 && len(in.Folders) == 0 && in.Fg == ""
+	return len(in.PaneNames) == 0 && in.Prompt == "" && len(in.Commands) == 0 && len(in.Folders) == 0 && in.Fg == ""
 }
 
 // Bounds on what is sent to a model. A Claude input's text (prompts,
@@ -86,6 +89,16 @@ func clip(s string, runes, bytes int) string {
 // safe as the last argument of a command line.
 func (in Input) Text() string {
 	var b strings.Builder
+	if len(in.PaneNames) > 0 {
+		b.WriteString("Names of the window's panes (label what they share):\n")
+		for _, n := range in.PaneNames {
+			b.WriteString("- " + clip(n, maxTitle, maxTitle) + "\n")
+		}
+		if len(in.Folders) > 0 {
+			b.WriteString("Folders: " + clip(strings.Join(in.Folders, ", "), maxFolder, maxFolder) + "\n")
+		}
+		return b.String()
+	}
 	if in.Prompt != "" {
 		const head = "Task prompt:\n"
 		var tail strings.Builder

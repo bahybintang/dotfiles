@@ -176,8 +176,9 @@ func TestHoverFollowsGeometry(t *testing.T) {
 	s.geomOK = false
 	// 0 summary, 1 search, 2 blank, 3-6 @1 (header, claude, + main,
 	// waiting for prompt…), 7 blank, 8 @2, 9 %2, 10 spacer, 11 %3,
-	// 12 blank, 13-14 @3 (header, ~/src), 15 blank, 16 "+".
-	for y, want := range map[int][2]int{3: {0, -1}, 6: {0, -1}, 7: {-1, -1}, 8: {1, -1}, 9: {1, 0}, 10: {-1, -1}, 11: {1, 1}, 14: {2, -1}} {
+	// 12 blank, 13-14 @3 (header, ~/src), 15 blank, 16 "+". A single
+	// pane's lines are its own (pane 0), the header the window's.
+	for y, want := range map[int][2]int{3: {0, -1}, 6: {0, 0}, 7: {-1, -1}, 8: {1, -1}, 9: {1, 0}, 10: {-1, -1}, 11: {1, 1}, 13: {2, -1}, 14: {2, 0}} {
 		s.onInput(motion(20, y))
 		if s.hover != want[0] || s.hoverPane != want[1] {
 			t.Errorf("expanded y=%d: hover %d/%d, want %v", y, s.hover, s.hoverPane, want)
@@ -425,13 +426,18 @@ func TestKeyboardNavigation(t *testing.T) {
 		in   ui.Input
 		want string
 	}{
+		// prefix+e lands on the active pane's line, a single pane's too;
+		// a single pane's line is a stop of its own after its header.
+		{key('k'), "@1/"},
+		{key('j'), "@1/%1"},
 		{key('j'), "@2/"},
 		{named("down"), "@2/%2"},
 		{key('j'), "@2/%3"},
 		{key('h'), "@2/"},
 		{named("ctrl-n"), "@2/%2"},
-		{key('G'), "@3/"},
-		{key('j'), "@3/"}, // stops at the end
+		{key('G'), "@3/%4"},
+		{key('j'), "@3/%4"}, // stops at the end
+		{key('k'), "@3/"},
 		{key('g'), "@3/"}, // waits for the second g
 		{key('g'), "@1/"},
 		{named("up"), "@1/"},
@@ -525,8 +531,8 @@ func TestKeyboardSearch(t *testing.T) {
 
 func TestKeyboardRename(t *testing.T) {
 	s := testSidebar(ui.ExpandedWidth)
-	s.onMessage("msg focus")
-	s.onInput(key('j')) // @2
+	s.onMessage("msg focus") // @1/%1, the active pane
+	s.onInput(key('j'))      // @2
 	s.onInput(key('r'))
 	if s.edit == nil || s.editWin != "@2" || s.editPane != "" {
 		t.Fatalf("r: edit %+v", s.edit)
@@ -567,18 +573,19 @@ func TestKeyboardRename(t *testing.T) {
 	if s.edit != nil || s.kbd {
 		t.Error("prefix+, edit did not end with focus back")
 	}
-	// A lone pane has no row: tmux's prompt instead.
+	// A lone pane is renamed inline on its own line, like any pane.
 	cmds(s).reset()
 	s.onMessage("msg rename-pane %4")
-	if s.edit != nil || len(cmds(s).cmds) != 1 || !strings.HasPrefix(cmds(s).cmds[0], "command-prompt") {
-		t.Errorf("lone pane: %v", cmds(s).cmds)
+	if s.edit == nil || s.editPane != "%4" || s.edit.Pane != 0 {
+		t.Errorf("lone pane: edit %+v %v", s.edit, cmds(s).cmds)
 	}
+	s.onInput(named("esc"))
 	// The sidebar's own pane id (prefix+. pressed while it has focus)
 	// means the current pane.
 	s.kbd = false
 	s.onMessage("msg rename-pane %9")
-	if s.editPane != "" || s.edit != nil {
-		t.Errorf("self resolves to the lone current pane, got edit %+v", s.edit)
+	if s.editPane != "%1" || s.edit == nil {
+		t.Errorf("self resolves to the lone current pane %%1, got %q %+v", s.editPane, s.edit)
 	}
 }
 

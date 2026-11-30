@@ -70,10 +70,15 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
 - `/  search` row under it (expanded). **[done]**
 - **Window group**: header `▎ N title` (one space; no reserved glyph column on headers;
   title one gap after the number), then items indented. **[done]**
-- **Panes** are listed only under windows with 2+ real panes, with dim
-  `├ │ └` tree glyphs. Single-pane windows show the window's own item lines,
-  untreed, with the pane's own name (`claude: <task>`, a shell pane's model
-  name) on the item line, its ⌁ / pin marks, and search matching it. **[done]**
+- **Panes** are listed with dim `├ │ └` tree glyphs under windows with 2+
+  real panes. A single-pane window's pane is drawn untreed under the
+  header, with the pane's own name (`claude: <task>`, a shell pane's model
+  name) on its item line, its ⌁ / pin marks, and search matching it. The
+  header is the window and the pane's lines are the pane, in a single-pane
+  window too: two cursor stops, two hover/click targets, each with its own
+  rename, lock and auto-name (§5). In compact view an idle, unnamed lone
+  shell has no line of its own (nothing to show), so only its header is a
+  stop. **[done]**
 - **Spacing**: between pane items one spacer line holding only the dim `│`
   connector (small gap); between windows exactly one blank line (slightly
   bigger). **[done]**
@@ -114,13 +119,17 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
 ## 4. Keyboard
 
 - `prefix+e` focuses the sidebar with the cursor on the active window's
-  row (its active pane's row in a multi-pane window), so `r` / `R` / `U`
-  right after act on what the user is looking at; the cursor stays put
+  active pane's line (in a single-pane window too; `k` goes up to the
+  window's header), so `r` / `R` / `U` / `a` right after act on the pane
+  the user is looking at; the cursor stays put
   when the sidebar already has focus, and goes back where it was when
   focus returns within 2 s of leaving. `prefix+W` collapse/expand. `prefix+w`
   stays tmux's tree chooser. `prefix+,` / `prefix+.` inline rename of the
   current window / pane (tmux prompt fallback when the sidebar is missing,
-  zoomed window, or a single pane). Manual names are locked. **[done]**
+  the window is zoomed, or the pane has no line of its own). Manual names
+  are locked, a window's and a pane's separately: renaming one never
+  locks or changes the other. Renaming a pane by hand renews its window's
+  summary (unless the window is locked). **[done]**
 - A name is manual (locked: `@name_locked` / `@pane_name_locked`) when set
   by inline rename (`r`, double-click, `prefix+,` / `prefix+.`) or by a
   plain `rename-window` or `new-window -n` outside the sidebar (tmux's
@@ -145,10 +154,13 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
   "Unlock all & refresh names": a second Enter within 3 s (the row reads
   "press Enter again to confirm") clears every lock in the session (and
   the hash behind each locked name), then runs "Refresh all". **[done]**
-- `a` on the cursor's row: re-run auto-name for real. Like `U`, and the
-  input hash of an unlocked name goes too, so it makes exactly one model
-  call even when nothing new was logged (where `R` logs "unchanged, no
-  call" and changes nothing). **[done]**
+- `a` (and the menu's "Re-run auto-name") on the cursor's row: re-run
+  auto-name for real. Like `U`, and the input hash of an unlocked name
+  goes too, so the row is named again even when nothing new was logged
+  (where `R` logs "unchanged, no call" and changes nothing): a pane, or a
+  window of several panes, with one model call; a single pane's window by
+  taking its pane's name. On a pane line it never touches the window's
+  lock, and a locked window name stays. **[done]**
 - Focused keys: `j`/`k` ↑/↓ move (scrolloff 2), `gg`/`G`, `Ctrl-d`/`Ctrl-u`
   half page, `PgUp`/`PgDn` `Ctrl-f`/`Ctrl-b` page **[done]**,
   `h` parent window, Enter/`l` go there, `/` search (↑/↓ Ctrl-n/p move among
@@ -170,13 +182,25 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
   timeout, backoff 5 min doubling to 1 h; `local` fallback marks names with a
   dim `⌁`. 2-4 lowercase words, ≤ 24 chars, trailing stopwords trimmed.
   **[done]**
-- Windows: Claude pane's task wins; otherwise the last ~10 commands across the
-  window's panes + folders. **[done]**
-- **Targets**: `R`, the menu, "Refresh all" and the periodic refresh name
-  the row they are on: a pane of a multi-pane window alone (`--pane-only`),
-  a multi-pane window's header the window, and a window with one user pane
-  (its row is the pane's item) both names from one call (`--pane %N`, or
-  `--window @N --claude-pane %N` for Claude). **[done]**
+- **Window and pane names are separate.** Each pane is named from its own
+  input; a window is a **summary of its panes' names** (`SummaryInput`:
+  the user panes' current names, hand-made ones included, active pane
+  first, each once, plus their folders). A window with one user pane takes
+  that pane's name (a Claude pane's without `claude: `), no model call; a
+  window with several makes one call to label what the names share,
+  skipped when the names are the ones it was last made from. The window
+  is renewed whenever a run changes one of its panes' names, and when it
+  is itself the target; a locked window name is never replaced. With
+  shell pane naming off, shell panes have no names, so a window none of
+  whose panes is named is named from the panes' own context as before
+  (the Claude task, else the last ~10 commands across panes + folders),
+  and the zsh trigger keeps its old rules for it. **[done]**
+- **Targets**: `R`, `U`, `a`, the menu, "Refresh all" and the periodic
+  refresh name the row they are on: a window header the window
+  (`--window @N`), a pane line that pane (`--pane %N`, or `--window @N
+  --claude-pane %N --pane-only` for Claude), in a single-pane window too.
+  "Refresh all" names each window's panes first, then the window.
+  **[done]**
 - Naming input (one builder per kind, `Gather` / `ShellPaneInput` /
   `PaneInput`, hashed by `inputHash`, the hash stored is the hash of what
   the model got): logged commands + folders; the foreground program only
@@ -194,13 +218,11 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
   prompts is not repeated. A Claude input stays within 2 KB (title 120 B,
   latest prompt 300 B, folder 200 B, the prompts take the rest, cuts
   marked `…`). **[done]**
-- Panes: Claude panes `claude: <task>` (in a single-pane window too, from
-  the window's call; a window already named from the pane's very prompt
-  gives the pane its name without a call); **shell panes get model names too**
-  from that pane's own commands, after the 2nd command and on repo/folder
-  change, at most once a minute per pane (a folder change inside the
-  minute is named by the next command after it); a single-pane window gets
-  window + pane name from one call. **[done]**
+- Panes: Claude panes `claude: <task>` from their own prompts (in a
+  single-pane window too); **shell panes get model names too** from that
+  pane's own commands, after the 2nd command and on repo/folder change, at
+  most once a minute per pane (a folder change inside the minute is named
+  by the next command after it). **[done]**
 - A fallback never replaces a model's name on an automatic run (trigger or
   refresh): the result is dropped and the model name kept, `@name_at`
   untouched. A fallback name is replaced by the next result. `--force`

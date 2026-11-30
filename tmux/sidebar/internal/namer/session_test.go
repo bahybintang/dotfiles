@@ -154,45 +154,51 @@ func TestClaudeInputBounded(t *testing.T) {
 }
 
 // U on a hand-made name: the lock and the input hash go, so the next
-// naming makes exactly one model call with the input unchanged and
-// replaces the name; R afterwards, with nothing new, makes none. Without
-// clearing the hash (the old U), the hand-made name stayed.
+// naming replaces the name: a pane, or a window of several panes, with
+// exactly one model call on an unchanged input; a single pane's window by
+// copying its pane's name, no call. R afterwards, with nothing new, makes
+// none. Without clearing the hash (the old U), a name made by a model
+// call stayed.
 func TestUnlockGivesFreshName(t *testing.T) {
 	shell := func(id, path string) PaneInfo { return PaneInfo{ID: id, Cmd: "zsh", Path: path} }
 	side := PaneInfo{ID: "%9", Sidebar: true}
+	two := func() *world {
+		w := newWorld(shell("%1", "/h/dotfiles"), shell("%2", "/h/infra"), side)
+		w.logs["%1"], w.logs["%2"] = twoCmds, twoCmds
+		w.opts["%1"], w.opts["%2"] = PaneOpts{Name: "dotfiles git"}, PaneOpts{Name: "infra git"}
+		return w
+	}
 	for _, c := range []struct {
-		name   string
-		world  func() *world
-		mode   func(*run)
-		target string // the name U unlocks
-		window bool   // that name is the window's (its @name_input is cleared)
-		pane   string // that pane's name (its @pane_name_input is cleared)
+		name      string
+		world     func() *world
+		mode      func(*run)
+		first, u  string // the calls of the first R, and of the run after U
+		window    bool   // the name U unlocks is the window's (@name_input cleared)
+		pane      string // ...or that pane's (@pane_name_input cleared)
+		oldUKeeps bool   // the old U (hash kept) left the hand-made name
 	}{
 		{"one shell pane", func() *world {
 			w := newWorld(shell("%1", "/h/dotfiles"), side)
 			w.logs["%1"] = twoCmds
 			return w
-		}, func(r *run) { r.spane, r.force = "%1", true }, "@1", true, "%1"},
+		}, func(r *run) { r.spane, r.force = "%1", true }, "%1", "%1", false, "%1", true},
 		{"one Claude pane", func() *world {
 			w := newWorld(PaneInfo{ID: "%1", Cmd: "claude", Claude: true, Path: "/h/api"}, side)
 			w.prompts["%1"] = PromptEntry{Text: "fix the login bug", Title: "Login bug"}
 			return w
-		}, func(r *run) { r.cpane, r.force = "%1", true }, "@1", true, "%1"},
-		{"window header of two", func() *world {
-			w := newWorld(shell("%1", "/h/dotfiles"), shell("%2", "/h/infra"), side)
-			w.logs["%1"], w.logs["%2"] = twoCmds, twoCmds
+		}, func(r *run) { r.winTarget, r.cpane, r.force = true, "%1", true }, "%1", "%1", false, "%1", true},
+		{"window header of one", func() *world {
+			w := newWorld(shell("%1", "/h/dotfiles"), side)
+			w.opts["%1"] = PaneOpts{Name: "dotfiles git"}
 			return w
-		}, func(r *run) { r.force = true }, "@1", true, ""},
-		{"pane of two", func() *world {
-			w := newWorld(shell("%1", "/h/dotfiles"), shell("%2", "/h/infra"), side)
-			w.logs["%1"], w.logs["%2"] = twoCmds, twoCmds
-			return w
-		}, func(r *run) { r.spane, r.force, r.paneOnly = "%2", true, true }, "%2", false, "%2"},
+		}, func(r *run) { r.winTarget, r.force = true, true }, "", "", true, "", false},
+		{"window header of two", two, func(r *run) { r.winTarget, r.force = true, true }, "@1", "@1", true, "", true},
+		{"pane of two", two, func(r *run) { r.spane, r.force, r.paneOnly = "%2", true, true }, "%2,@1", "%2,@1", false, "%2", true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := c.world()
-			if got := w.run(t, c.mode); len(got) != 1 {
-				t.Fatalf("first R: %v", got)
+			if got := strings.Join(w.run(t, c.mode), ","); got != c.first {
+				t.Fatalf("first R: %q, want %q", got, c.first)
 			}
 			// The user renames it by hand: a lock, the old input hash kept.
 			handMade := func() {
@@ -231,14 +237,16 @@ func TestUnlockGivesFreshName(t *testing.T) {
 			if got := w.run(t, c.mode); len(got) != 0 || name() != "my own name" {
 				t.Fatalf("R on the locked name: %v %q", got, name())
 			}
-			unlock(false) // the old U: the hand-made name stays
-			if got := w.run(t, c.mode); len(got) != 0 || name() != "my own name" {
-				t.Fatalf("old U: %v %q", got, name())
+			if c.oldUKeeps {
+				unlock(false) // the old U: the hand-made name stays
+				if got := w.run(t, c.mode); len(got) != 0 || name() != "my own name" {
+					t.Fatalf("old U: %v %q", got, name())
+				}
+				handMade()
 			}
-			handMade()
 			unlock(true) // U now
-			if got := w.run(t, c.mode); len(got) != 1 || got[0] != c.target || name() == "my own name" {
-				t.Errorf("U: calls %v, name %q", got, name())
+			if got := strings.Join(w.run(t, c.mode), ","); got != c.u || name() == "my own name" {
+				t.Errorf("U: calls %q (want %q), name %q", got, c.u, name())
 			}
 			if got := w.run(t, c.mode); len(got) != 0 {
 				t.Errorf("R after U with nothing new: %v", got)

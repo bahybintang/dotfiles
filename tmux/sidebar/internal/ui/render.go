@@ -62,7 +62,7 @@ type Row struct {
 	Locked   bool      // the user named it (@name_locked): dim pin
 	Status   Status    // the highest of its panes'
 	Badge    string    // "attention" | "done" | "": for the flash and the footer
-	Panes    []PaneRow // every user pane; a single one is the window's own item
+	Panes    []PaneRow // every user pane; a single one is drawn untreed, its own cursor stop
 }
 
 func (r Row) multi() bool { return len(r.Panes) >= 2 }
@@ -261,7 +261,7 @@ type piece struct {
 	fg       string
 	lastItem bool        // the window's last item: └, and no │ under it
 	nth      int         // line of its item: 0 the status line, 1 the next...
-	paneIdx  int         // the pane drawn (also for a single pane, whose pane is -1)
+	paneIdx  int         // the pane drawn
 	snip     *search.Hit // a search snippet line: highlight its matches
 }
 
@@ -370,10 +370,7 @@ func (v View) block(i int, f filtered) []piece {
 	for k, j := range shown {
 		p := r.Panes[j]
 		last := k == len(shown)-1
-		owner := j
-		if !r.multi() {
-			owner = -1 // a single pane's lines are the window's
-		}
+		owner := j // a single pane's lines are its own too: a cursor stop of their own
 		var lines []piece
 		if k > 0 && r.multi() && !v.Compact {
 			out = append(out, piece{kind: pieceSpacer, row: i, pane: spacerPane, paneIdx: -1})
@@ -1192,7 +1189,7 @@ func (v View) railRow(i, w int) []seg {
 // tree is the item's tree column: ├ / └ on its first line, │ below it
 // unless it is the window's last item. A single pane has no tree.
 func (v View) tree(pc piece, first bool) seg {
-	if pc.pane < 0 {
+	if pc.pane < 0 || !v.Rows[pc.row].multi() {
 		return seg{"   ", style{}}
 	}
 	t := "│"

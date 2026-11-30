@@ -81,19 +81,9 @@ func RefreshPick(s Snapshot, byPane map[string][]claude.Session, c RefreshCtx) [
 		users := s.UserPanes(w.ID)
 		if c.Windows && !w.Locked && due(w.NameAt, w.CheckedAt) {
 			if (hasClaude(users) && newPrompt(users, w.NameAt)) || (!hasClaude(users) && newCmds(users, w.NameAt) >= refreshMinCommands) {
-				switch {
-				case len(users) != 1:
-					consider(w.NameAt, "--window", w.ID, "--refresh")
-				case hasClaude(users):
-					// One pane: one call names the window and the pane.
-					consider(w.NameAt, "--window", w.ID, "--claude-pane", users[0].ID, "--refresh")
-				default:
-					consider(w.NameAt, "--pane", users[0].ID, "--refresh")
-				}
+				// The window's summary of its panes' names.
+				consider(w.NameAt, "--window", w.ID, "--refresh")
 			}
-		}
-		if len(users) < 2 {
-			continue // a lone pane's name is the window's
 		}
 		for _, p := range users {
 			if p.NameLocked || !due(p.NameAt, p.CheckedAt) {
@@ -172,63 +162,38 @@ func (s *Sidebar) refreshCmd(picks [][]string) string {
 }
 
 // nameArgs are the `tmux-sidebar name` arguments that name one row now
-// (R, U, the menu, Refresh all). A pane row names that pane alone; a
-// window with one user pane names the pane and the window in one call
-// (SPEC §5), whichever row the cursor is on; a window header with
-// several panes names the window. --force only says this is manual: the
-// namer still skips a locked name and an unchanged input.
+// (R, U, a, the menu, Refresh all). Window and pane names are separate
+// (SPEC §5): a window header names the window, as a summary of its
+// panes' names; a pane line names that pane from its own input, and the
+// window follows if the pane's name changes. --force only says this is
+// manual: the namer still skips a locked name and an unchanged input.
 func (s *Sidebar) nameArgs(win, pane string) []string {
-	single := false
-	if users := s.snap.UserPanes(win); len(users) == 1 && (pane == "" || pane == users[0].ID) {
-		pane, single = users[0].ID, true
-	}
 	if pane == "" {
 		return []string{"name", "--window", win, "--force"}
 	}
-	var args []string
-	p := s.snap.Pane(pane)
-	if len(s.byPane[pane]) > 0 || (p != nil && namer.IsClaudeCmd(p.Cmd)) {
-		args = []string{"name", "--window", win, "--claude-pane", pane}
-	} else {
-		args = []string{"name", "--pane", pane}
+	if p := s.snap.Pane(pane); len(s.byPane[pane]) > 0 || (p != nil && namer.IsClaudeCmd(p.Cmd)) {
+		return []string{"name", "--window", win, "--claude-pane", pane, "--pane-only", "--force"}
 	}
-	if !single {
-		args = append(args, "--pane-only")
-	}
-	return append(args, "--force")
+	return []string{"name", "--pane", pane, "--force"}
 }
 
-// rowLocks are the lock options a row's name is protected by: what R
-// leaves alone and U clears. A single-pane window's row is its window
-// and its pane. unset also forgets each locked name's input hash
-// (@name_input, @pane_name_input): a hand-made name was not made from
-// that input, so after U the next naming calls the model once even when
-// nothing new was logged, and replaces it.
+// rowLocks is the lock a row's name is protected by: what R leaves alone
+// and U clears. A window header is the window's name, a pane line the
+// pane's, also in a single-pane window. unset also forgets the locked
+// name's input hash (@name_input, @pane_name_input): a hand-made name was
+// not made from that input, so after U the next naming replaces it even
+// when nothing new was logged.
 func (s *Sidebar) rowLocks(win, pane string) (locked bool, unset []string) {
-	users := s.snap.UserPanes(win)
-	if pane == "" && len(users) == 1 {
-		pane = users[0].ID
-	}
-	winLocked, paneLocked := false, false
-	if w := s.snap.Window(win); w != nil && (pane == "" || len(users) == 1) {
-		winLocked = w.Locked
-		if winLocked {
-			unset = append(unset, unlockWindow(win)...)
+	if pane == "" {
+		if w := s.snap.Window(win); w != nil && w.Locked {
+			return true, unlockWindow(win)
 		}
+		return false, nil
 	}
-	if p := s.snap.Pane(pane); p != nil {
-		paneLocked = p.NameLocked
-		if paneLocked {
-			unset = append(unset, unlockPane(pane)...)
-		}
+	if p := s.snap.Pane(pane); p != nil && p.NameLocked {
+		return true, unlockPane(pane)
 	}
-	switch {
-	case pane == "": // a window header with several panes
-		return winLocked, unset
-	case len(users) == 1: // the window and its pane: kept only when both are
-		return winLocked && paneLocked, unset
-	}
-	return paneLocked, unset
+	return false, nil
 }
 
 // hintFor is how long the footer leads with "U unlock" after R on a
@@ -274,11 +239,11 @@ func unlockPane(pane string) []string {
 // the input changes. An unlocked row is just R.
 func (s *Sidebar) unlockRename(win, pane string) { s.unlockAndName(win, pane, false) }
 
-// rerunName is `a`, "re-run auto-name" for real: U, and the input hash of
-// an unlocked name goes too, so the row makes exactly one model call even
-// when nothing new was logged (R would log "unchanged, no call"). The
-// targets are the ones nameArgs names: a multi-pane header its window, a
-// pane of a multi-pane window that pane, a single-pane window both.
+// rerunName is `a` and the menu's "Re-run auto-name", for real: U, and
+// the input hash of an unlocked name goes too, so the row is named again
+// even when nothing new was logged (R would log "unchanged, no call"): a
+// pane, or a window of several panes, with one model call; a single
+// pane's window by taking its pane's name.
 func (s *Sidebar) rerunName(win, pane string) { s.unlockAndName(win, pane, true) }
 
 func (s *Sidebar) unlockAndName(win, pane string, fresh bool) {
@@ -288,16 +253,10 @@ func (s *Sidebar) unlockAndName(win, pane string, fresh bool) {
 		id = pane
 	}
 	if fresh {
-		users := s.snap.UserPanes(win)
-		p := pane
-		if p == "" && len(users) == 1 {
-			p = users[0].ID
-		}
-		if p == "" || len(users) == 1 {
+		if pane == "" {
 			unset = append(unset, "set -wu -t "+win+" @name_input")
-		}
-		if p != "" {
-			unset = append(unset, "set -pu -t "+p+" @pane_name_input")
+		} else {
+			unset = append(unset, "set -pu -t "+pane+" @pane_name_input")
 		}
 	}
 	if len(unset) > 0 {
@@ -383,18 +342,16 @@ func (s *Sidebar) refreshAll() {
 	n := 0
 	for _, w := range s.snap.Windows {
 		users := s.snap.UserPanes(w.ID)
-		if locked, _ := s.rowLocks(w.ID, ""); !locked {
-			calls = append(calls, s.selfCmd(s.nameArgs(w.ID, "")...))
-			n++
-		}
-		if len(users) < 2 {
-			continue // the window's call named its only pane too
-		}
+		// Panes first: the window is a summary of their names.
 		for _, p := range users {
 			if !p.NameLocked {
 				calls = append(calls, s.selfCmd(s.nameArgs(w.ID, p.ID)...))
 				n++
 			}
+		}
+		if locked, _ := s.rowLocks(w.ID, ""); !locked {
+			calls = append(calls, s.selfCmd(s.nameArgs(w.ID, "")...))
+			n++
 		}
 	}
 	if n == 0 {
