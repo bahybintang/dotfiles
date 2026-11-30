@@ -60,8 +60,9 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
 - **Window group**: header `▎ N title` (one space; no reserved glyph column on headers;
   title one gap after the number), then items indented. **[done]**
 - **Panes** are listed only under windows with 2+ real panes, with dim
-  `├ │ └` tree glyphs. Single-pane windows show the window's own item lines.
-  **[done]**
+  `├ │ └` tree glyphs. Single-pane windows show the window's own item lines,
+  untreed, with the pane's own name (`claude: <task>`, a shell pane's model
+  name) on the item line, its ⌁ / pin marks, and search matching it. **[done]**
 - **Spacing**: between pane items one spacer line holding only the dim `│`
   connector (small gap); between windows exactly one blank line (slightly
   bigger). **[done]**

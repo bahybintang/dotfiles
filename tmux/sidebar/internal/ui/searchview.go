@@ -165,7 +165,7 @@ func (v View) filterNow(q string) filtered {
 			pid := ""
 			if len(r.Panes) == 1 {
 				p := r.Panes[0]
-				names = append(names, p.Branch, p.Folder, p.Label)
+				names = append(names, p.Branch, p.Folder, p.Name, p.Label)
 				pid = p.ID
 				c = merge(v.content(r.ID, true), v.content(p.ID, false))
 			}

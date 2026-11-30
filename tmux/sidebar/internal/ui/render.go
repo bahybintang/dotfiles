@@ -378,9 +378,10 @@ func (v View) block(i int, f filtered) []piece {
 		if k > 0 && r.multi() && !v.Compact {
 			out = append(out, piece{kind: pieceSpacer, row: i, pane: spacerPane, paneIdx: -1})
 		}
-		if r.multi() || p.Label != "" || p.Status != StatusNone {
-			lines = append(lines, piece{kind: pieceItem})
+		if r.multi() || p.Name != "" || p.Label != "" || p.Status != StatusNone {
+			lines = append(lines, piece{kind: pieceItem}) // a lone pane's line carries its name
 		}
+
 		var hit *search.Hit
 		if v.query() != "" {
 			hit = f.paneHit[i][j]
@@ -1220,7 +1221,7 @@ func (v View) item(pc piece, w int) []seg {
 	p := r.Panes[j]
 	g, gfg := statusGlyph(p.Status, v.Spin)
 	text := p.Name
-	if !r.multi() {
+	if text == "" {
 		text = p.Label
 	}
 	nameSt := style{fg: Subtext0}
@@ -1248,9 +1249,9 @@ func (v View) item(pc piece, w int) []seg {
 	}
 	mark := ""
 	switch {
-	case r.multi() && p.Fallback:
+	case p.Fallback:
 		mark = "⌁"
-	case r.multi() && p.Locked:
+	case p.Locked:
 		mark = PinMark
 	}
 	if p.Naming {
@@ -1270,7 +1271,7 @@ func (v View) item(pc piece, w int) []seg {
 		if h := v.filter().paneHit[pc.row][j]; h != nil {
 			field := 0 // the pane's name
 			if !r.multi() {
-				field = 3 // a lone pane's label (the window's fields come first)
+				field = 3 // a lone pane's name (the window's fields come first)
 			}
 			pos = h.NamePos[field]
 		}

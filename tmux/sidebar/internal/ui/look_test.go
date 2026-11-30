@@ -679,3 +679,21 @@ func TestContentSearch(t *testing.T) {
 		t.Error("tab did not change the snippet")
 	}
 }
+
+// A single-pane window lists its pane's own name, not just what runs in it,
+// and a search matches that name.
+func TestLonePaneShowsName(t *testing.T) {
+	v := sample(ExpandedWidth)
+	v.Rows[2].Panes[0].Name = "zsh: terraform plan"
+	v.Rows[3].Panes[0].Name = "claude: weekly notes"
+	got := strings.Join(plain(Render(v)), "\n")
+	for _, want := range []string{"     zsh: terraform plan", "     ○ claude: weekly notes"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in\n%s", want, got)
+		}
+	}
+	v.Search = &Search{Query: []rune("terraform")}
+	if got := strings.Join(plain(Render(v)), "\n"); !strings.Contains(got, "zsh: terraform plan") {
+		t.Errorf("search by lone pane name:\n%s", got)
+	}
+}
