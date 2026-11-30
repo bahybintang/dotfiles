@@ -771,6 +771,8 @@ func Nav(v View) []Hit {
 	return out
 }
 
+// baseBg is the sidebar's background: none of its own (the terminal's,
+// like every other pane), except while a window's flash shows.
 func (v View) baseBg() string {
 	switch v.Flash {
 	case "done":
@@ -778,7 +780,7 @@ func (v View) baseBg() string {
 	case "attention":
 		return flashAttnBg
 	}
-	return Mantle
+	return ""
 }
 
 // pulse is the running glyph's colour ramp, stepped by the spinner tick:
