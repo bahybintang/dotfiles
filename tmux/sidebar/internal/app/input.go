@@ -94,10 +94,13 @@ func (s *Sidebar) onInput(in ui.Input) bool {
 		return dirty
 	case m.Press:
 		// Any click focuses the sidebar (tmux's binding selected the pane),
-		// except on the buttons and the scroll indicators.
-		switch hit.Kind {
-		case ui.HitButton, ui.HitCompact, ui.HitUp, ui.HitDown:
-		case ui.HitActivity:
+		// except on the buttons, the scroll indicators and a pane line.
+		switch {
+		case hit.Kind == ui.HitButton, hit.Kind == ui.HitCompact, hit.Kind == ui.HitUp, hit.Kind == ui.HitDown:
+		case hit.IsPane() && m.Button == ui.ButtonLeft:
+			// A pane line: the release focuses that pane. Keyboard mode
+			// now would draw the cursor's fill for the moment until then.
+		case hit.Kind == ui.HitActivity:
 			s.openLog() // keys scroll it: it takes focus
 		default:
 			s.enterKbd()
@@ -144,6 +147,14 @@ func (s *Sidebar) onInput(in ui.Input) bool {
 			s.lastClick = click{row: id, at: time.Now()}
 			if s.scrollbackFind(hit) != nil {
 				s.jump() // the cursor is on it: Enter's scrollback landing
+				return true
+			}
+			if hit.IsPane() {
+				// A pane line: go to that pane and leave focus there (out
+				// of keyboard mode, or the sidebar takes focus back, here
+				// or after following into the pane's window).
+				s.exitKbd(false)
+				s.selectHit(hit, true)
 				return true
 			}
 			s.selectHit(hit, false)

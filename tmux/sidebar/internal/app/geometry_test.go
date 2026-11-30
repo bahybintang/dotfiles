@@ -384,31 +384,46 @@ func TestDragAcrossBlocks(t *testing.T) {
 	}
 }
 
-// A click focuses the sidebar and switches to the clicked pane; focus
-// stays in the sidebar.
+// A press focuses the sidebar; a click on a pane line switches to that
+// pane and leaves focus there (keyboard mode ends, so neither the same
+// window nor following into another hands focus back to the sidebar).
 func TestClickFocusesAndSelects(t *testing.T) {
 	s := testSidebar(ui.ExpandedWidth)
 	defer stop(s)
+	// A press on a pane line does not enter keyboard mode: its cursor
+	// fill would flash over the window until the release.
 	s.onInput(lpress(8, 11))
-	if !s.kbd || !cmds(s).has("select-pane -t %9") {
-		t.Fatalf("press did not focus: kbd %v %v", s.kbd, cmds(s).cmds)
+	if s.kbd || cmds(s).has("select-pane -t %9") {
+		t.Fatalf("press on a pane line focused the sidebar: kbd %v %v", s.kbd, cmds(s).cmds)
 	}
+	s.onInput(lpress(8, 8)) // the window header still does
+	if !s.kbd || !cmds(s).has("select-pane -t %9") {
+		t.Fatalf("press on a header did not focus: kbd %v %v", s.kbd, cmds(s).cmds)
+	}
+	s.onInput(release(8, 8))
+	s.kbd, s.lastClick = false, click{}
+	s.onInput(lpress(8, 11))
 	cmds(s).reset()
 	s.onInput(release(8, 11))
 	c := strings.Join(cmds(s).cmds, " ; ")
-	if c != "select-window -t @2 ; select-pane -t %3" || !s.kbd || s.lastActive["@2"] != "%3" {
+	if c != "select-pane -t %1 ; select-window -t @2 ; select-pane -t %3" || s.kbd || s.lastActive["@2"] != "%3" {
 		t.Errorf("click on %%3: %q kbd %v", c, s.kbd)
 	}
-	if s.curWin != "@2" || s.curPane != "%3" {
-		t.Errorf("cursor %s/%s", s.curWin, s.curPane)
-	}
-	// A pane in the sidebar's own window: select it, then the sidebar again.
+	// A pane in the sidebar's own window: clicked, it keeps focus.
 	cmds(s).reset()
 	s.rows[0].Panes = append(s.rows[0].Panes, ui.PaneRow{ID: "%5", Name: "logs"})
 	s.snap.Panes = append(s.snap.Panes, Pane{Window: "@1", ID: "%5", Cmd: "zsh"})
+	s.kbd = true // pressed
+	s.lastClick = click{}
+	s.selectHit(ui.PaneHit(0, 1), true)
+	if c := strings.Join(cmds(s).cmds, " ; "); c != "select-window -t @1 ; select-pane -t %5" {
+		t.Errorf("same-window pane click: %q", c)
+	}
+	// Keyboard Enter on it (not a click): the sidebar keeps focus.
+	cmds(s).reset()
 	s.selectHit(ui.PaneHit(0, 1), false)
 	if c := strings.Join(cmds(s).cmds, " ; "); c != "select-window -t @1 ; select-pane -t %5 ; select-pane -t %9" {
-		t.Errorf("same-window pane: %q", c)
+		t.Errorf("same-window pane, keyboard: %q", c)
 	}
 }
 

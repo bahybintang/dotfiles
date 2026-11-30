@@ -114,9 +114,11 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
 
 ## 3. Mouse
 
-- Click a row: go to that window/pane; the sidebar takes focus (like a tmux
-  pane). Click a user pane: focus returns there and an expanded overlay
-  collapses (format-only `MouseDown1Pane` counter). **[done]**
+- Click a window header: go to that window; the sidebar takes focus (like
+  a tmux pane), for j/k. Click a pane line: go to that pane and focus it
+  (out of keyboard mode; an unpinned overlay collapses). Click a user pane:
+  focus returns there and an expanded overlay collapses (format-only
+  `MouseDown1Pane` counter). **[done]**
 - Double-click: inline rename. Right-click: menu (Rename, Close, Move up/down,
   New window here, Re-run auto-name; pane rows: Rename pane, Close pane,
   Re-run auto-name). On a row with a hand-made (locked) name the last item
