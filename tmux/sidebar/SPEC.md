@@ -91,8 +91,15 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
 - Status glyphs: running `●` (colour pulses green), waiting `◐` yellow,
   done-unvisited `✓` teal, idle `○`, failed `✕` red, plain shell none.
   Attention overrides the glyph colour to yellow. **[done]**
-- No background of its own: the terminal's, like the other panes (a
-  window's done/attention flash still tints it). **[done]**
+- **Background: the terminal's, a shade darker** (×0.8 a channel; Catppuccin
+  Mocha's base comes out as its mantle). Asked with OSC 11 (tmux answers
+  with the colour its client's terminal reported) at start, on resize and
+  on a colour scheme change (mode 2031, DSR 997), so a new terminal theme
+  follows. No reply: no background of its own. A window's done/attention
+  flash still tints it. With a translucent terminal the shade stays
+  translucent only if the terminal applies its opacity to painted cells
+  (Ghostty: `background-opacity-cells = true`, set in this repo's config).
+  **[done]**
 - Active window/pane: accent `▎` marker. Keyboard cursor: soft background
   fill, only while the sidebar has focus. No other fills. **[done]**
 - **Collapsed rail**: summary line, one blank line, windows one per line with

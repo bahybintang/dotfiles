@@ -3,6 +3,7 @@
 package ui
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -108,6 +109,7 @@ type View struct {
 	Cursor        *Cursor // nil unless the sidebar has keyboard focus
 	Search        *Search // nil unless a search is open
 	Flash         string  // badge kind while the rail flashes
+	Bg            string  // the sidebar's background ("rrggbb"), "" for the terminal's
 	Pinned        bool
 	// Scroll is the first content line of the list shown (the list scrolls
 	// between the search line and the footer); Layout clamps it.
@@ -771,8 +773,8 @@ func Nav(v View) []Hit {
 	return out
 }
 
-// baseBg is the sidebar's background: none of its own (the terminal's,
-// like every other pane), except while a window's flash shows.
+// baseBg is the sidebar's background: Bg (the terminal's own, a shade
+// darker), or none when the terminal did not say; a window's flash tints it.
 func (v View) baseBg() string {
 	switch v.Flash {
 	case "done":
@@ -780,7 +782,21 @@ func (v View) baseBg() string {
 	case "attention":
 		return flashAttnBg
 	}
-	return ""
+	return v.Bg
+}
+
+// SidebarShade is how much darker the sidebar is than the terminal.
+const SidebarShade = 0.8
+
+// Darken scales a "rrggbb" colour by f (0..1): the sidebar's background
+// from the terminal's. "" stays "".
+func Darken(hex string, f float64) string {
+	if len(hex) != 6 {
+		return ""
+	}
+	r, g, b := rgb(hex)
+	d := func(c int) int { return int(float64(c)*f + 0.5) }
+	return fmt.Sprintf("%02x%02x%02x", d(r), d(g), d(b))
 }
 
 // pulse is the running glyph's colour ramp, stepped by the spinner tick:

@@ -17,9 +17,16 @@ type Term struct {
 }
 
 const (
-	setup   = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[2J"
-	restore = "\x1b[?1004l\x1b[?1006l\x1b[?1003l\x1b[?7h\x1b[?25h\x1b[?1049l"
+	// ?2031h: report colour scheme changes (DSR 997), to ask for the
+	// background again (QueryBg).
+	setup   = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[?2031h\x1b[2J"
+	restore = "\x1b[?2031l\x1b[?1004l\x1b[?1006l\x1b[?1003l\x1b[?7h\x1b[?25h\x1b[?1049l"
 )
+
+// QueryBg asks the terminal for its default background (OSC 11); the
+// reply arrives as an Input with Bg set. tmux answers with the colour its
+// client's terminal reported.
+func (t *Term) QueryBg() { t.out.WriteString("\x1b]11;?\x1b\\") }
 
 // Open puts stdin/stdout into sidebar mode.
 func Open() (*Term, error) {

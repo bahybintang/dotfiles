@@ -26,6 +26,18 @@ const (
 // onInput handles one mouse or key event; true means tmux state must be
 // re-synced (expand/collapse, window switched, ...).
 func (s *Sidebar) onInput(in ui.Input) bool {
+	switch {
+	case in.Bg != "":
+		bg := ui.Darken(in.Bg, ui.SidebarShade)
+		changed := bg != s.bg
+		s.bg = bg
+		return changed
+	case in.Theme:
+		s.queryBg() // the scheme changed: the background may have
+		return false
+	case in.Key == nil && in.Mouse == nil:
+		return false
+	}
 	if in.Key != nil {
 		return s.onKey(*in.Key)
 	}

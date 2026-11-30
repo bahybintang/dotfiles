@@ -175,6 +175,7 @@ type Sidebar struct {
 	ownSelect         time.Time // the sidebar's own last select-pane
 	focusInAt         time.Time
 	followed          bool      // moved windows since the last reconcile
+	bg                string    // the sidebar's background: the terminal's, darkened (queryBg)
 	winLayout         string    // the active window's #{window_layout}
 	refloatAt         time.Time // the last move of a misplaced sidebar cell (floatpos.go)
 
@@ -317,6 +318,7 @@ func (s *Sidebar) run() (code int) {
 	if s.useWatch != nil {
 		useWatchC = s.useWatch.C
 	}
+	s.queryBg()
 	s.watchUsage()
 	s.fetchUsage()
 	if s.actWatch != nil {
@@ -375,6 +377,7 @@ func (s *Sidebar) run() (code int) {
 				s.w, s.h = s.term.Size()
 				s.term.Invalidate()
 				s.refreshHover()
+				s.queryBg() // another client's terminal may answer now
 			} else {
 				return 0
 			}
@@ -1332,6 +1335,14 @@ func (s *Sidebar) createSpacer(win string) {
 	s.tm.Run(cmds...)
 }
 
+// queryBg asks the terminal for its background (ui.Term.QueryBg); the
+// reply sets s.bg (onInput). Without a terminal (tests), nothing.
+func (s *Sidebar) queryBg() {
+	if s.term != nil {
+		s.term.QueryBg()
+	}
+}
+
 // follow moves the sidebar into win without killing it: a floating
 // placeholder is created there, swapped with the sidebar, and the
 // placeholder (now in the old window) is killed. move-pane would tile the
@@ -1496,7 +1507,7 @@ func (s *Sidebar) view() ui.View {
 		Width: s.w, Height: s.h, Rows: s.rows, Session: s.sessName,
 		Stale: s.staleN, Spin: s.spin, Hover: s.hover, HoverPane: s.hoverPane,
 		HoverPlus: s.hoverPlus, HoverSearch: s.hoverSearch,
-		DragFrom: -1, DragTo: -1, Flash: s.flash, Pinned: s.pinned, Search: s.search,
+		DragFrom: -1, DragTo: -1, Flash: s.flash, Bg: s.bg, Pinned: s.pinned, Search: s.search,
 		Collapsed: !s.pinned, HoverButton: s.hoverButton,
 		Scroll: s.scroll, Compact: s.compact, HoverCompact: s.hoverCompact,
 		NoPreviews: !s.cfg.Previews, NoElapsed: !s.cfg.Elapsed, NoBranch: !s.cfg.ShowBranch, HoverSettings: s.hoverSettings,

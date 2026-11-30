@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"fmt"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -32,10 +34,14 @@ type Key struct {
 	Name string
 }
 
-// Input is a Mouse or a Key.
+// Input is a Mouse, a Key, or a terminal report: Bg is the terminal's
+// default background ("rrggbb") answering an OSC 11 query, Theme a
+// colour scheme change (DSR 997, mode 2031).
 type Input struct {
 	Mouse *Mouse
 	Key   *Key
+	Bg    string
+	Theme bool
 }
 
 // Parse splits raw terminal input into events. rest is an incomplete
@@ -47,6 +53,32 @@ func Parse(b []byte) (evs []Input, rest []byte) {
 			if len(b) == 1 {
 				evs = append(evs, Input{Key: &Key{Name: "esc"}})
 				return evs, nil
+			}
+			if b[1] == ']' {
+				// OSC, ended by BEL or ST: the OSC 11 reply.
+				end, n := -1, 0
+				for j := 2; j < len(b); j++ {
+					if b[j] == 0x07 {
+						end, n = j, 1
+						break
+					}
+					if b[j] == 0x1b && j+1 < len(b) && b[j+1] == '\\' {
+						end, n = j, 2
+						break
+					}
+				}
+				if end < 0 {
+					if len(b) > 512 {
+						b = b[2:] // not a reply: drop the introducer
+						continue
+					}
+					return evs, b
+				}
+				if hex, ok := parseOSC11(string(b[2:end])); ok {
+					evs = append(evs, Input{Bg: hex})
+				}
+				b = b[end+n:]
+				continue
 			}
 			if b[1] != '[' && b[1] != 'O' {
 				// Alt+key or a lone Esc followed by typing: report Esc.
@@ -70,6 +102,10 @@ func Parse(b []byte) (evs []Input, rest []byte) {
 				if m, ok := parseSGR(seq[1:], final == 'M'); ok {
 					evs = append(evs, Input{Mouse: &m})
 				}
+				continue
+			}
+			if final == 'n' && (string(seq) == "?997;1" || string(seq) == "?997;2") {
+				evs = append(evs, Input{Theme: true})
 				continue
 			}
 			name := ""
@@ -180,4 +216,30 @@ func parseSGR(p []byte, press bool) (Mouse, bool) {
 	}
 	m.Button = cb & 3
 	return m, true
+}
+
+// parseOSC11 reads an OSC 11 reply, "11;rgb:RRRR/GGGG/BBBB" (1 to 4 hex
+// digits a channel), as "rrggbb".
+func parseOSC11(body string) (string, bool) {
+	rest, ok := strings.CutPrefix(body, "11;rgb:")
+	if !ok {
+		return "", false
+	}
+	ch := strings.Split(rest, "/")
+	if len(ch) != 3 {
+		return "", false
+	}
+	out := ""
+	for _, c := range ch {
+		if len(c) < 1 || len(c) > 4 {
+			return "", false
+		}
+		v, err := strconv.ParseUint(c, 16, 16)
+		if err != nil {
+			return "", false
+		}
+		max := uint64(1)<<(4*len(c)) - 1
+		out += fmt.Sprintf("%02x", v*255/max)
+	}
+	return out, true
 }
