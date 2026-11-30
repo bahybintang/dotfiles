@@ -1232,15 +1232,14 @@ func (s *Sidebar) reconcile() bool {
 		// Resizing or moving panes would unzoom the window.
 		return s.runAll(cmds)
 	}
-	top, height := s.frame(active)
-	if me.Width != s.width() || me.Height != height {
-		cmds = append(cmds, fmt.Sprintf("resize-pane -t %s -x %d -y %d", s.self, s.width(), height))
+	if me.Width != s.width() || me.Height != active.Height {
+		cmds = append(cmds, fmt.Sprintf("resize-pane -t %s -x %d -y %d", s.self, s.width(), active.Height))
 		if s.width() > ui.CollapsedWidth {
 			cmds = append(cmds, "move-pane -P front -t "+s.self)
 		}
 	}
-	if me.Left != 0 || me.Top != top {
-		cmds = append(cmds, fmt.Sprintf("move-pane -t %s -X 0 -Y %d", s.self, top))
+	if me.Left != 0 || me.Top != 0 {
+		cmds = append(cmds, "move-pane -t "+s.self+" -X 0 -Y 0")
 	}
 	// Keyboard pane moves can land on the spacer (input disabled); hand
 	// focus back to the user's pane.
@@ -1333,17 +1332,6 @@ func (s *Sidebar) createSpacer(win string) {
 	s.tm.Run(cmds...)
 }
 
-// frame is the rows the sidebar covers in win: its spacer's, so the
-// sidebar sits inside the pane borders like a tiled pane (below the pane
-// title line a window with 2+ panes draws at the top, which the full
-// height covered); the whole height when win has no spacer yet.
-func (s *Sidebar) frame(win *Window) (top, height int) {
-	if sp := s.snap.RolePanes(win.ID, RoleSpacer); len(sp) > 0 && sp[0].Height > 0 {
-		return sp[0].Top, sp[0].Height
-	}
-	return 0, win.Height
-}
-
 // follow moves the sidebar into win without killing it: a floating
 // placeholder is created there, swapped with the sidebar, and the
 // placeholder (now in the old window) is killed. move-pane would tile the
@@ -1353,8 +1341,7 @@ func (s *Sidebar) follow(win *Window) {
 	s.pressed, s.dragTo = nil, -1
 	// Zoom survives only with -A (creating, or later killing, a plain
 	// floating pane in a zoomed window unzooms it) and swap-pane -Z.
-	top, height := s.frame(win)
-	out, err := s.tm.Run(fmt.Sprintf("new-pane -dIA -B none -x %d -y %d -X 0 -Y %d -t %s -P -F '#{pane_id}'", s.width(), height, top, floatTarget(&s.snap, win)))
+	out, err := s.tm.Run(fmt.Sprintf("new-pane -dIA -B none -x %d -y %d -X 0 -Y 0 -t %s -P -F '#{pane_id}'", s.width(), win.Height, floatTarget(&s.snap, win)))
 	if err != nil || len(out) == 0 || len(out[0]) == 0 {
 		logf("follow: %v", err)
 		return
