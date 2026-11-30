@@ -63,7 +63,9 @@ func Dial(session string) (*Control, error) {
 	if err != nil {
 		return nil, err
 	}
-	args := append(base, "-C", "attach-session", "-t", session, "-f", "no-output,ignore-size")
+	// new-layouts: #{window_layout} in tmux 3.8's JSON, which lists
+	// floating panes (app/floatpos.go); older servers ignore the flag.
+	args := append(base, "-C", "attach-session", "-t", session, "-f", "no-output,ignore-size,new-layouts")
 	cmd := exec.Command(Bin, args...)
 	cmd.Env = envWithoutTMUX()
 	stdin, err := cmd.StdinPipe()

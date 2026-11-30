@@ -174,7 +174,9 @@ type Sidebar struct {
 	pendingG          bool      // "g" pressed, waiting for the second
 	ownSelect         time.Time // the sidebar's own last select-pane
 	focusInAt         time.Time
-	followed          bool // moved windows since the last reconcile
+	followed          bool      // moved windows since the last reconcile
+	winLayout         string    // the active window's #{window_layout}
+	refloatAt         time.Time // the last move of a misplaced sidebar cell (floatpos.go)
 
 	collapseC chan struct{}
 	flashC    chan struct{}
@@ -779,6 +781,7 @@ func (s *Sidebar) reload() bool {
 		"list-panes -s -t "+s.sid+" -F "+tmux.Quote(paneFormat),
 		"list-clients -t "+s.sid+" -F "+tmux.Quote(clientFormat),
 		optsCmd(s.sid),
+		"display -p -t "+s.sid+" '#{window_layout}'",
 	)
 	if err != nil || len(out) < 4 {
 		logf("reload: %v", err)
@@ -795,6 +798,10 @@ func (s *Sidebar) reload() bool {
 	}
 	s.snap = snap
 	s.applyOpts(out[3])
+	s.winLayout = ""
+	if len(out) > 4 && len(out[4]) > 0 {
+		s.winLayout = out[4][0]
+	}
 	for _, p := range s.snap.Panes {
 		if p.Active && p.Role == "" {
 			s.lastActive[p.Window] = p.ID
@@ -1214,6 +1221,13 @@ func (s *Sidebar) reconcile() bool {
 		s.follow(active)
 		return true
 	}
+	// A cell with a tiled sibling after it breaks mouse resizing of the
+	// user's stacked panes (floatpos.go): move it behind them.
+	if !active.Zoomed && !s.dragging && time.Since(s.refloatAt) >= refloatEvery && floatMisplaced(s.winLayout, s.self) {
+		s.refloatAt = time.Now()
+		s.follow(active)
+		return true
+	}
 	if active.Zoomed {
 		// Resizing or moving panes would unzoom the window.
 		return s.runAll(cmds)
@@ -1327,7 +1341,7 @@ func (s *Sidebar) follow(win *Window) {
 	s.pressed, s.dragTo = nil, -1
 	// Zoom survives only with -A (creating, or later killing, a plain
 	// floating pane in a zoomed window unzooms it) and swap-pane -Z.
-	out, err := s.tm.Run(fmt.Sprintf("new-pane -dIA -B none -x %d -y %d -X 0 -Y 0 -t %s -P -F '#{pane_id}'", s.width(), win.Height, win.ID))
+	out, err := s.tm.Run(fmt.Sprintf("new-pane -dIA -B none -x %d -y %d -X 0 -Y 0 -t %s -P -F '#{pane_id}'", s.width(), win.Height, floatTarget(&s.snap, win)))
 	if err != nil || len(out) == 0 || len(out[0]) == 0 {
 		logf("follow: %v", err)
 		return
