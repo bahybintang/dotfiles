@@ -46,6 +46,7 @@ type press struct {
 type menuReq struct {
 	hit  ui.Hit
 	x, y int
+	move bool // the "Move to window…" chooser, not the row's menu
 }
 
 type click struct {
@@ -144,6 +145,7 @@ type Sidebar struct {
 	paneBusy    bool            // a Claude pane is working: the spinner ticks
 	pressed     *press
 	dragTo      int
+	dragPane    int // with dragTo: the pane item under the pointer, -1 the header
 	lastClick   click
 	edit        *ui.Edit
 	editWin     string
@@ -428,7 +430,11 @@ func (s *Sidebar) run() (code int) {
 		if r := s.menuReq; r != nil {
 			s.menuReq = nil
 			s.render()
-			s.menu(r.hit, r.x, s.menuLine(r.hit, r.y))
+			if r.move {
+				s.moveMenu(r.hit, r.x, s.menuLine(r.hit, r.y))
+			} else {
+				s.menu(r.hit, r.x, s.menuLine(r.hit, r.y))
+			}
 			s.menuOpen, s.menuAt = true, time.Now()
 		}
 		s.render()
@@ -1214,11 +1220,27 @@ func (s *Sidebar) reconcile() bool {
 		for _, sp := range spacers[1:] {
 			cmds = append(cmds, "kill-pane -t "+sp.ID)
 		}
+		if spacerMisplaced(spacers[0], w) {
+			// A swap-pane (prefix+{ / }), rotate-window or layout change moved
+			// it into the user's panes: recreate it as the left column.
+			cmds = append(cmds, "kill-pane -t "+spacers[0].ID)
+			continue
+		}
 		// Mid-drag the user owns the active spacer's width: resizing it back
 		// would end tmux's border drag (onDragSettled snaps it afterwards).
 		if spacers[0].Width != s.spacerWidth() && !(s.dragging && w.ID == active.ID) {
 			cmds = append(cmds, fmt.Sprintf("resize-pane -t %s -x %d", spacers[0].ID, s.spacerWidth()))
 		}
+	}
+	if !me.Floating {
+		// A swap-pane aimed at the sidebar tiled it and floated the user's
+		// pane in its place: swap them back.
+		if f := floatingUserPane(snap, me.Window); f != "" {
+			s.tm.Run("swap-pane -d -s " + s.self + " -t " + f)
+		} else {
+			s.follow(active)
+		}
+		return true
 	}
 	if me.Window != active.ID {
 		s.follow(active)
@@ -1372,6 +1394,27 @@ func (s *Sidebar) follow(win *Window) {
 	}
 }
 
+// spacerMisplaced: the spacer is no longer the full-height column at the
+// window's left edge (a pane border status line may take one row).
+func spacerMisplaced(sp Pane, w Window) bool {
+	return sp.Floating || sp.Left != 0 || sp.Top > 1 || (w.Height > 0 && sp.Height < w.Height-1)
+}
+
+// floatingUserPane is the floating user pane of win a swap with the
+// sidebar left in its cell (at 0,0; else any floating one); "" when none.
+func floatingUserPane(snap Snapshot, win string) string {
+	pick := ""
+	for _, p := range snap.UserPanes(win) {
+		switch {
+		case p.Floating && p.Left == 0 && p.Top == 0:
+			return p.ID
+		case p.Floating && pick == "":
+			pick = p.ID
+		}
+	}
+	return pick
+}
+
 // killIfOnlyRoles kills win only if, when tmux runs it, the window still
 // has exactly n panes and none of them is a user pane (no role). The check
 // runs inside tmux, so a pane opened since the snapshot, or a snapshot that
@@ -1507,7 +1550,7 @@ func (s *Sidebar) view() ui.View {
 		Width: s.w, Height: s.h, Rows: s.rows, Session: s.sessName,
 		Stale: s.staleN, Spin: s.spin, Hover: s.hover, HoverPane: s.hoverPane,
 		HoverPlus: s.hoverPlus, HoverSearch: s.hoverSearch,
-		DragFrom: -1, DragTo: -1, Flash: s.flash, Bg: s.bg, Pinned: s.pinned, Search: s.search,
+		DragFrom: -1, DragFromPane: -1, DragTo: -1, DragToPane: -1, Flash: s.flash, Bg: s.bg, Pinned: s.pinned, Search: s.search,
 		Collapsed: !s.pinned, HoverButton: s.hoverButton,
 		Scroll: s.scroll, Compact: s.compact, HoverCompact: s.hoverCompact,
 		NoPreviews: !s.cfg.Previews, NoElapsed: !s.cfg.Elapsed, NoBranch: !s.cfg.ShowBranch, HoverSettings: s.hoverSettings,
@@ -1528,8 +1571,9 @@ func (s *Sidebar) view() ui.View {
 	if s.kbd {
 		v.Cursor = s.resolveCursor(v)
 	}
-	if s.pressed != nil && s.pressed.hit.Kind == ui.HitRow && !s.pressed.hit.IsPane() && s.dragTo >= 0 {
-		v.DragFrom, v.DragTo = s.pressed.hit.Row, s.dragTo
+	if s.pressed != nil && s.pressed.button == ui.ButtonLeft && s.pressed.hit.Kind == ui.HitRow && s.dragTo >= 0 {
+		v.DragFrom, v.DragFromPane = s.pressed.hit.Row, s.pressed.hit.Pane
+		v.DragTo, v.DragToPane = s.dragTo, s.dragPane
 	}
 	for _, r := range s.rows {
 		if r.Badge == "attention" {

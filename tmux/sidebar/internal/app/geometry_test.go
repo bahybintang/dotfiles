@@ -376,11 +376,18 @@ func TestDragAcrossBlocks(t *testing.T) {
 	if !cmds(s).has("swap-window -d -s @1 -t @2") || !cmds(s).has("swap-window -d -s @1 -t @3") {
 		t.Errorf("reorder %v", cmds(s).cmds)
 	}
-	// A pane item does not start a drag.
-	s.onInput(lpress(8, 11))
-	s.onInput(ui.Input{Mouse: &ui.Mouse{Button: ui.ButtonLeft, Motion: true, X: 8, Y: 13}})
-	if s.dragTo != -1 {
-		t.Errorf("pane drag to %d", s.dragTo)
+	// A pane item drags too: onto another window it joins it (SPEC §3).
+	cmds(s).reset()
+	g := s.layout()
+	py, wy := g.PaneY(1, 1), g.RowY(2)
+	s.onInput(lpress(8, py))
+	s.onInput(ui.Input{Mouse: &ui.Mouse{Button: ui.ButtonLeft, Motion: true, X: 8, Y: wy}})
+	if s.dragTo != 2 {
+		t.Errorf("pane drag to %d, want 2", s.dragTo)
+	}
+	s.onInput(release(8, wy))
+	if c := strings.Join(cmds(s).cmds, "\n"); !strings.Contains(c, "join-pane") || !strings.Contains(c, "-s %3 -t %4") {
+		t.Errorf("pane drop on @3: %s", c)
 	}
 }
 

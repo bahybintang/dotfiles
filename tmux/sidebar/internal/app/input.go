@@ -78,9 +78,11 @@ func (s *Sidebar) onInput(in ui.Input) bool {
 	}
 	switch {
 	case m.Motion:
-		if s.pressed != nil && s.pressed.button == ui.ButtonLeft && s.pressed.hit.Kind == ui.HitRow && !s.pressed.hit.IsPane() {
+		// A window header drags to reorder; a pane line to another pane
+		// (swap) or window (join), dropped where it is released.
+		if s.pressed != nil && s.pressed.button == ui.ButtonLeft && s.pressed.hit.Kind == ui.HitRow {
 			if hit.Kind == ui.HitRow {
-				s.dragTo = hit.Row
+				s.dragTo, s.dragPane = hit.Row, hit.Pane
 			}
 			// Dragging onto the first or last list line scrolls.
 			g := s.layout()
@@ -136,6 +138,8 @@ func (s *Sidebar) onInput(in ui.Input) bool {
 		switch {
 		case p.hit.Kind == ui.HitRow && !p.hit.IsPane() && dragTo >= 0 && dragTo != p.hit.Row && hit.Kind == ui.HitRow:
 			s.reorder(p.hit.Row, dragTo)
+		case p.hit.IsPane() && dragTo >= 0 && hit.Kind == ui.HitRow && hit != p.hit:
+			s.dropPane(p.hit, hit)
 		case p.hit.Kind == ui.HitRow && hit == p.hit:
 			s.setCursor(hit)
 			id := s.hitID(hit)
@@ -610,12 +614,7 @@ func (s *Sidebar) menu(h ui.Hit, x, y int) {
 		return
 	}
 	r := s.rows[h.Row]
-	// Menu commands are format-expanded when the menu is built and again
-	// by run-shell, so the shell command is escaped twice.
-	esc2 := func(sh string) string { return tmux.EscapeFormat(tmux.EscapeFormat(sh)) }
-	act := func(a, id string) string {
-		return tmux.Quote("run -b " + tmux.Quote(esc2(s.selfCmd("msg", s.sid, a, id, client))))
-	}
+	act := s.menuCmd(client)
 	var title string
 	var items []string
 	if h.IsPane() {
@@ -629,6 +628,11 @@ func (s *Sidebar) menu(h ui.Hit, x, y int) {
 		items = []string{
 			"Rename pane", "r", act("prename", p.ID),
 			"Close pane", "x", act("pclose", p.ID),
+			"", "", "",
+			"Move up", "u", act("pup", p.ID),
+			"Move down", "d", act("pdown", p.ID),
+			"Move to window…", "m", act("pmove", p.ID),
+			"Break to new window", "b", act("pbreak", p.ID),
 			"", "", "",
 			autoLabel, "a", autoname,
 		}
@@ -650,6 +654,22 @@ func (s *Sidebar) menu(h ui.Hit, x, y int) {
 			autoLabel, "a", autoname,
 		}
 	}
+	s.showMenu(client, title, items, x, y)
+}
+
+// menuCmd builds a menu item's command: `msg <action> <id> <client>` to
+// this sidebar. Menu commands are format-expanded when the menu is built
+// and again by run-shell, so the shell command is escaped twice.
+func (s *Sidebar) menuCmd(client string) func(a, id string) string {
+	esc2 := func(sh string) string { return tmux.EscapeFormat(tmux.EscapeFormat(sh)) }
+	return func(a, id string) string {
+		return tmux.Quote("run -b " + tmux.Quote(esc2(s.selfCmd("msg", s.sid, a, id, client))))
+	}
+}
+
+// showMenu opens a display-menu of (label, key, command) triples, a ""
+// label being a separator, under line y.
+func (s *Sidebar) showMenu(client, title string, items []string, x, y int) {
 	// Not opened from a mouse binding, so -M to take clicks, and -O so the
 	// release of the right button that opened it does not close it.
 	cmd := []string{"display-menu", "-O", "-M", "-b", "rounded",
@@ -722,11 +742,24 @@ func (s *Sidebar) menuAction(action, target string) {
 			run(target, "")
 		}
 		return
-	case "prename", "pclose", "pkill":
+	case "prename", "pclose", "pkill", "pup", "pdown", "pmove", "pbreak":
 		if s.snap.Pane(target) == nil {
 			return
 		}
 		switch action {
+		case "pup", "pdown":
+			s.enterKbd() // the cursor follows the pane, for J/K next
+			d := -1
+			if action == "pdown" {
+				d = 1
+			}
+			s.movePane(target, d)
+		case "pmove":
+			if h, ok := s.paneHit(target); ok {
+				s.menuReq = &menuReq{hit: h, x: 1, y: -1, move: true}
+			}
+		case "pbreak":
+			s.breakPane(target, false)
 		case "prename":
 			s.enterKbd()
 			s.startEditPane(target, false)
@@ -734,6 +767,12 @@ func (s *Sidebar) menuAction(action, target string) {
 			s.closePane(target)
 		case "pkill":
 			s.killPane(target)
+		}
+		return
+	}
+	if win, ok := strings.CutPrefix(action, "pjoin:"); ok {
+		if s.snap.Pane(target) != nil && s.snap.Window(win) != nil {
+			s.joinPane(target, win, false)
 		}
 		return
 	}
@@ -1100,6 +1139,22 @@ func (s *Sidebar) navKey(k ui.Key) bool {
 			} else {
 				s.closeWindow(s.hitID(h))
 			}
+		}
+	case r == 'K' || r == 'J':
+		if h, ok := s.cursorHit(); ok {
+			d := 1
+			if r == 'K' {
+				d = -1
+			}
+			s.moveRow(h, d)
+		}
+	case r == 'm':
+		if h, ok := s.cursorHit(); ok && h.IsPane() {
+			s.menuReq = &menuReq{hit: h, x: 1, y: -1, move: true}
+		}
+	case r == 'b':
+		if h, ok := s.cursorHit(); ok && h.IsPane() {
+			s.breakPane(s.hitID(h), false)
 		}
 	case r == 'n':
 		s.exitKbd(false)

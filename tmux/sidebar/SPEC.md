@@ -55,6 +55,14 @@ Status legend: **[done]** shipped on `master`, **[done]** being built on branch
   active window's layout shows a tiled cell after it. The control client
   attaches with `new-layouts` so `#{window_layout}` is the JSON form that
   lists floating cells. **[done]**
+- **tmux's own pane moves cannot break it.** The spacer (the tiled left
+  column the floating sidebar covers) and the sidebar are panes to tmux:
+  `swap-pane` (`prefix+{` / `}`, which wraps from the last pane onto the
+  spacer), `rotate-window` and the layout keys move them like any other.
+  The sync kills a spacer that is no longer the full-height left column
+  and recreates it, and swaps a tiled sidebar back with the floating user
+  pane that took its cell (the one at 0,0 first). The user panes keep the
+  order the swap gave them. **[done]**
 - Status bar off while the sidebar runs; it comes back if the sidebar is
   missing or crashes. **[done]**
 
@@ -121,9 +129,19 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
   `MouseDown1Pane` counter). **[done]**
 - Double-click: inline rename. Right-click: menu (Rename, Close, Move up/down,
   New window here, Re-run auto-name; pane rows: Rename pane, Close pane,
-  Re-run auto-name). On a row with a hand-made (locked) name the last item
+  Move up/down, Move to window…, Break to new window, Re-run auto-name).
+  "Move to window…" opens a second menu: every other window (keys 1-9),
+  then "New window". On a row with a hand-made (locked) name the last item
   is "Unlock & auto-name" / "Unlock & auto-name pane" instead: the only menu
-  way back to auto-naming (clears the lock, then names like `R`). Drag a row: reorder windows. `+` row: new window.
+  way back to auto-naming (clears the lock, then names like `R`). Drag a window header: reorder windows. Drag a pane line: onto
+  another pane of its window it swaps with it; onto another window's
+  header or pane it joins that window as its last pane. While a drag
+  is held (from its first motion) it shows: the dragged item dims, the
+  drop target gets a peach `▎` and a peach bold name (every line of a
+  target window; only the target pane's for a swap), and the footer says
+  what the release does: `⇅ move to 3 notes`, `⇄ swap with zsh · api`,
+  `→ join 3 notes`, or, over nothing droppable, `⇅ drag onto a window` /
+  `⇄ drag onto a pane or window`. `+` row: new window.
   Middle-click: close (confirm if a non-shell process runs). **[done]**
 - Wheel scrolls the list without taking focus. **[done]**
 
@@ -180,6 +198,20 @@ our own. Catppuccin Mocha palette, JetBrainsMono Nerd Font.
   its index, when the list re-ranks; Esc clears), `r` rename, `x` close, `n` new window, `c` compact
   **[done]**, `s` settings **[done]**, `R` refresh name **[done]**, `a` re-run auto-name **[done]**, `L` activity
   log **[done]**, Esc/`q`/Ctrl-c back to the previous pane. **[done core]**
+- **Rearranging** (cursor row; the cursor follows what moved, so a key
+  repeats the move): `K` / `J` move up / down. A window header swaps with
+  the window above / below (`swap-window`). A pane line swaps with the
+  pane before / after it in its window (`swap-pane -d`); past its window's
+  first pane it joins the window above as that window's last pane, past
+  its last it joins the window below as the first (`join-pane -d`, side
+  by side when the target pane is at least twice as wide as tall, else
+  stacked), and past the first / last window it breaks out into a new
+  window on that side. A lone pane at the list's end stays. `m` on a pane
+  line: the "Move to window…" menu; `b`: break it out into a new window
+  after its own (`break-pane -d -a`; a window's only pane stays). The
+  active window's only pane moving out takes the client with it (the
+  emptied window closes, §1 reconcile). A move renews both windows'
+  summary names (§5). **[done]**
 - Footer hints while focused, dropped from the right to fit, `esc` always
   kept: `j/k move  ⏎ go  r rename  esc back`; search and edit have their own
   sets. **[done]**

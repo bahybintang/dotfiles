@@ -103,8 +103,10 @@ type View struct {
 	HoverPane     int // with Hover >= 0: -1 the window, else that pane's item
 	HoverPlus     bool
 	HoverSearch   bool
-	DragFrom      int // -1 when not dragging
-	DragTo        int
+	DragFrom      int // row pressed for a drag, -1 when not dragging
+	DragFromPane  int // its pane item, -1 a window header
+	DragTo        int // row under the pointer, -1 none yet
+	DragToPane    int
 	Edit          *Edit
 	Cursor        *Cursor // nil unless the sidebar has keyboard focus
 	Search        *Search // nil unless a search is open
@@ -917,7 +919,7 @@ func RenderFrame(v View) ([]string, Geometry) {
 		case pieceInfo:
 			segs = v.info(pc)
 		case pieceSpacer:
-			segs = []seg{v.bar(pc.row, false), {"  │", style{fg: Surface2}}}
+			segs = []seg{v.bar(pc.row, pc.pane, false), {"  │", style{fg: Surface2}}}
 		case pieceSetting:
 			segs = v.settingLine(pc.row, w)
 		case pieceLog:
@@ -1102,12 +1104,13 @@ func (v View) searchLine(w int, bg string) string {
 		seg{" ", style{bg: Lavender}})
 }
 
-// bar is column 0: the accent ▎ on the active window's header and on
-// its current pane's status and branch lines, peach on a drag target,
-// else blank. The keyboard cursor is a background, not a bar.
-func (v View) bar(row int, on bool) seg {
+// bar is column 0 of a line of row (pane -1: the header): the accent ▎
+// on the active window's header and on its current pane's status and
+// branch lines, peach on a drop target, else blank. The keyboard cursor is
+// a background, not a bar.
+func (v View) bar(row, pane int, on bool) seg {
 	const glyph = "▎"
-	if v.DragFrom >= 0 && v.DragTo == row && v.DragTo != v.DragFrom {
+	if v.dropOn(row, pane) {
 		return seg{glyph, style{fg: Peach}}
 	}
 	if on && row >= 0 && row < len(v.Rows) && v.Rows[row].Active {
@@ -1143,13 +1146,16 @@ func (v View) header(i, w int, ctx bool) []seg {
 	case v.hovered(i, -1) || v.cursorOn(i, -1):
 		num, name = style{fg: Text}, style{fg: Sky, bold: true}
 	}
-	if ctx || v.DragFrom == i {
+	switch {
+	case v.dropOn(i, -1):
+		num, name = style{fg: Peach, bold: true}, style{fg: Peach, bold: true}
+	case ctx || v.dragSource(i, -1):
 		name = style{fg: Overlay0}
 	}
 	n := numCell(r.Index)
 	// `▎ N title`: one space between number and title (two read as a
 	// gap); no reserved glyph column, headers have no status glyph.
-	segs := []seg{v.bar(i, true), {n, num}, {" ", style{}}}
+	segs := []seg{v.bar(i, -1, true), {n, num}, {" ", style{}}}
 	lead := 1 + Width(n) + 1
 	if v.Edit != nil && v.Edit.Row == i && v.Edit.Pane < 0 {
 		return append(segs, editSegs(v.Edit, w-lead-rightPad)...)
@@ -1191,12 +1197,15 @@ func (v View) railRow(i, w int) []seg {
 	case v.hovered(i, -1):
 		num, name = style{fg: Text}, style{fg: Text}
 	}
-	if v.DragFrom == i {
+	switch {
+	case v.dropOn(i, -1):
+		num, name = style{fg: Peach, bold: true}, style{fg: Peach, bold: true}
+	case v.dragSource(i, -1):
 		name = style{fg: Overlay0}
 	}
 	g, gfg := statusGlyph(r.Status, v.Spin)
 	n := numCell(r.Index)
-	segs := []seg{v.bar(i, true), {n, num}, {" ", style{}}, {g, style{fg: gfg, bold: r.Status == StatusWait}}, {" ", style{}}}
+	segs := []seg{v.bar(i, -1, true), {n, num}, {" ", style{}}, {g, style{fg: gfg, bold: r.Status == StatusWait}}, {" ", style{}}}
 	lead := 1 + Width(n) + 3
 	if v.Edit != nil && v.Edit.Row == i && v.Edit.Pane < 0 {
 		return append(segs, editSegs(v.Edit, w-lead)...)
@@ -1250,7 +1259,13 @@ func (v View) item(pc piece, w int) []seg {
 	case p.Claude:
 		nameSt = style{fg: Flamingo}
 	}
-	segs := []seg{v.bar(pc.row, v.onBar(pc)), v.tree(pc, true), {" ", style{}}, {g, style{fg: gfg, bold: p.Status == StatusWait}}, {" ", style{}}}
+	switch {
+	case v.dropOn(pc.row, pc.pane) && pc.pane >= 0 && v.DragTo == v.DragFrom:
+		nameSt = style{fg: Peach, bold: true} // the pane a swap lands on
+	case v.dragSource(pc.row, pc.pane) && pc.pane >= 0:
+		nameSt = style{fg: Overlay0}
+	}
+	segs := []seg{v.bar(pc.row, pc.pane, v.onBar(pc)), v.tree(pc, true), {" ", style{}}, {g, style{fg: gfg, bold: p.Status == StatusWait}}, {" ", style{}}}
 	if v.Edit != nil && v.Edit.Row == pc.row && v.Edit.Pane == j && pc.pane >= 0 {
 		return append(segs, editSegs(v.Edit, w-textCol-rightPad)...)
 	}
@@ -1303,7 +1318,7 @@ func (v View) item(pc piece, w int) []seg {
 
 // info is a line under an item, in its own colour.
 func (v View) info(pc piece) []seg {
-	segs := []seg{v.bar(pc.row, v.onBar(pc)), v.tree(pc, false), {"   ", style{}}}
+	segs := []seg{v.bar(pc.row, pc.pane, v.onBar(pc)), v.tree(pc, false), {"   ", style{}}}
 	if h := pc.snip; h != nil {
 		// glyph, space, the line cut around its first match
 		tw := max(0, v.inner()-textCol-rightPad-2)
@@ -1361,6 +1376,10 @@ func (v View) footer(out []string, w int, bg string, wrap func(string) string) {
 	for i, l := range ul {
 		out[h-2-len(ul)+i] = wrap(line(w, bg, l...))
 	}
+	if v.dragging() && v.DragTo >= 0 {
+		out[h-1] = wrap(line(w, bg, v.dragHint(w)...))
+		return
+	}
 	if v.Cursor != nil || v.Search != nil || v.Edit != nil || v.Settings != nil || v.Log != nil {
 		// The activity glyph keeps its place at the right end.
 		if a, ok := v.actSeg(); ok && w > Width(a.text)+4 {
@@ -1373,6 +1392,77 @@ func (v View) footer(out []string, w int, bg string, wrap func(string) string) {
 		return
 	}
 	out[h-1] = wrap(line(w, bg, v.footerInfo(w)...))
+}
+
+// Drop is what releasing a drag does: a window header moves to another
+// window's place; a pane line swaps with another pane of its window, or
+// joins another window.
+type Drop int
+
+const (
+	DropNone Drop = iota
+	DropMove
+	DropSwap
+	DropJoin
+)
+
+func (v View) dragging() bool { return v.DragFrom >= 0 && v.DragFrom < len(v.Rows) }
+
+// dragSource: row/pane is the item being dragged.
+func (v View) dragSource(row, pane int) bool {
+	return v.dragging() && v.DragTo >= 0 && row == v.DragFrom && pane == v.DragFromPane
+}
+
+// DropTarget is the drop under the pointer: the row, and the pane for a
+// swap (-1: the whole window).
+func (v View) DropTarget() (row, pane int, d Drop) {
+	if !v.dragging() || v.DragTo < 0 || v.DragTo >= len(v.Rows) {
+		return -1, -1, DropNone
+	}
+	switch {
+	case v.DragFromPane < 0 && v.DragTo != v.DragFrom:
+		return v.DragTo, -1, DropMove
+	case v.DragFromPane < 0:
+	case v.DragTo != v.DragFrom:
+		return v.DragTo, -1, DropJoin
+	case v.DragToPane >= 0 && v.DragToPane != v.DragFromPane:
+		return v.DragTo, v.DragToPane, DropSwap
+	}
+	return -1, -1, DropNone
+}
+
+// dropOn: a line of row/pane is part of the drop target (every line of a
+// target window, only the target pane's for a swap).
+func (v View) dropOn(row, pane int) bool {
+	r, p, d := v.DropTarget()
+	return d != DropNone && r == row && (p < 0 || p == pane)
+}
+
+// dragHint is the footer while dragging: what the release will do.
+func (v View) dragHint(w int) []seg {
+	r, p, d := v.DropTarget()
+	glyph, text := "⇅", "drag onto a window"
+	if v.DragFromPane >= 0 {
+		glyph, text = "⇄", "drag onto a pane or window"
+	}
+	switch d {
+	case DropMove:
+		text = fmt.Sprintf("move to %d %s", v.Rows[r].Index, v.Rows[r].Name)
+	case DropJoin:
+		glyph, text = "→", fmt.Sprintf("join %d %s", v.Rows[r].Index, v.Rows[r].Name)
+	case DropSwap:
+		pr := v.Rows[r].Panes[p]
+		name := pr.Name
+		if name == "" {
+			name = pr.Label
+		}
+		text = "swap with " + name
+	}
+	st := style{fg: Overlay1}
+	if d != DropNone {
+		st = style{fg: Peach, bold: true}
+	}
+	return []seg{{" " + glyph + " ", style{fg: Peach, bold: true}}, {pad(sanitize(text), max(0, w-4)), st}}
 }
 
 // actSeg is the footer's activity glyph: the spinner (with the count of
