@@ -131,3 +131,8 @@ if [[ -n $TMUX || $TERM_PROGRAM == ghostty ]] \
   && ! tmux has-session -t '=cswap-auto' 2>/dev/null; then
   tmux new-session -d -s cswap-auto "while true; do ${commands[cswap]} auto; sleep 10; done"
 fi
+
+# cmux's claude wrapper adds the hooks its sidebar needs; brew shellenv in .zprofile pushes it behind Homebrew's claude.
+if [[ -n $CMUX_CLAUDE_WRAPPER_SHIM_ROOT ]]; then
+  path=($CMUX_CLAUDE_WRAPPER_SHIM_ROOT $path)
+fi
