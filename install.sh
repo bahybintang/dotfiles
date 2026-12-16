@@ -246,6 +246,27 @@ install_tmux_sidebar() {
 
 # Claude Code hooks that name tmux windows and badge them when Claude is done
 # or needs you. Merged into ~/.claude/settings.json; other settings are kept.
+# Claude Code, and cswap (claude-swap) for rotating between Claude accounts.
+install_claude() {
+  header "Claude Code"
+  if is_macos; then
+    cask claude-code@latest
+  elif installed claude; then
+    skip "claude"
+  else
+    info "Installing Claude Code..."
+    curl -fsSL https://claude.ai/install.sh | bash && success "claude"
+  fi
+
+  pkg uv
+  if uv tool list 2>/dev/null | grep -q '^claude-swap '; then
+    skip "claude-swap (cswap)"
+  else
+    info "Installing claude-swap..."
+    uv tool install claude-swap && success "claude-swap (cswap)"
+  fi
+}
+
 install_claude_hooks() {
   header "Claude Code hooks for tmux-sidebar"
   if ! installed claude; then
@@ -534,6 +555,7 @@ main() {
     install_neovim
     install_lang_managers
     install_tmux_sidebar
+    install_claude
     install_claude_hooks
     install_cloud
     install_containers
