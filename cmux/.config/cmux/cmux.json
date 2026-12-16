@@ -475,6 +475,9 @@
   //       "simulatorToggleAppearance" : "cmd+shift+a"
   //     }
   //   },
+  "sidebar": {
+    "showAgentUsage": true
+  },
   "app": {
     "accentColor": "cmux"
   },
