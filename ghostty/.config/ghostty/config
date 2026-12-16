@@ -1,5 +1,6 @@
 shell-integration = "zsh"
-command = zsh -l -c "tmux attach -t base || tmux new -s base"
+# cmux reads this file too: give its panes a plain shell, attach tmux only in Ghostty
+command = zsh -l -c "[ -n \"$CMUX_SURFACE_ID\" ] && exec zsh -l; tmux attach -t base || tmux new -s base"
 font-family = "JetBrainsMono Nerd Font"
 background-opacity = 1
 # Apply that opacity to cells with a painted background too (the tmux
