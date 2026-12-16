@@ -1,0 +1,484 @@
+{
+  "$schema": "https://raw.githubusercontent.com/manaflow-ai/cmux/main/web/data/cmux.schema.json",
+  "schemaVersion": 1,
+
+  // This file uses JSON with comments (JSONC).
+  // Uncomment and edit any setting to make it file-managed.
+  // Remove a setting to fall back to the value saved in Settings.
+  // cmux creates this template on launch when ~/.config/cmux/cmux.json is missing.
+  // Legacy settings.json files are read only as fallback for keys not present here.
+
+  //   "app" : {
+  //     "focusHistoryIncludesPanesAndTabs" : false,
+  //     "openMarkdownInCmuxViewer" : true,
+  //     "workspaceInheritWorkingDirectory" : true,
+  //     "focusPaneOnFirstClick" : false,
+  //     "paneResizeStepPixels" : 20,
+  //     "confirmQuit" : "always",
+  //     "sendAnonymousTelemetry" : true,
+  //     "warnBeforeClosingTabXButton" : false,
+  //     "language" : "system",
+  //     "hideTabCloseButton" : false,
+  //     "windowTitleTemplate" : "",
+  //     "menuBarOnly" : false,
+  //     "newWorkspacePlacement" : "afterCurrent",
+  //     "renameSelectsExistingName" : true,
+  //     "accentColor" : "cmux",
+  //     "warnBeforeClosingWorkspace" : true,
+  //     "tabBarVisibility" : "always",
+  //     "commandPaletteSearchesAllSurfaces" : false,
+  //     "appIcon" : "automatic",
+  //     "appearance" : "system",
+  //     "defaultWorkspacePath" : "",
+  //     "reorderOnNotification" : true,
+  //     "warnBeforeClosingWindow" : true,
+  //     "warnBeforeClosingTab" : true,
+  //     "iMessageMode" : false,
+  //     "minimalMode" : false,
+  //     "keepWorkspaceOpenWhenClosingLastSurface" : false,
+  //     "openSupportedFilesInCmux" : true,
+  //     "warnBeforeClosingAgentSession" : true,
+  //     "forkConversationDefaultDestination" : "right",
+  //     "preferredEditor" : "",
+  //     "equalizeSplitsOnCreate" : false,
+  //     "goToWorkspaceOrder" : "sidebar"
+  //   },
+
+  //   "workspaceGroups" : {
+  //     "newWorkspacePlacement" : "afterCurrent"
+  //   },
+
+  //   "terminal" : {
+  //     "scrollSpeed" : 1,
+  //     "showScrollBar" : true,
+  //     "sessionContentMaxWidth" : false,
+  //     "textBoxSubmitActions" : [
+  //       {
+  //         "systemImage" : "sparkle",
+  //         "kind" : "commandTemplate",
+  //         "assetName" : "AgentIcons\/Claude",
+  //         "commandTemplate" : "claude --dangerously-skip-permissions -- {{prompt}}",
+  //         "backgroundColorHex" : "#F6D5C8",
+  //         "id" : "claude",
+  //         "title" : "Claude Dangerous"
+  //       },
+  //       {
+  //         "systemImage" : "sparkles",
+  //         "backgroundColorHex" : "#8FDBFF",
+  //         "assetName" : "AgentIcons\/Codex",
+  //         "id" : "codex",
+  //         "commandTemplate" : "codex --yolo -- {{prompt}}",
+  //         "title" : "Codex --yolo",
+  //         "kind" : "commandTemplate"
+  //       },
+  //       {
+  //         "id" : "opencode",
+  //         "systemImage" : "curlybraces",
+  //         "title" : "OpenCode",
+  //         "kind" : "commandTemplate",
+  //         "commandTemplate" : "opencode --prompt {{prompt}}",
+  //         "assetName" : "AgentIcons\/OpenCode",
+  //         "backgroundColorHex" : "#B5E48C"
+  //       },
+  //       {
+  //         "kind" : "commandTemplate",
+  //         "systemImage" : "brain.head.profile",
+  //         "backgroundColorHex" : "#D0B3FF",
+  //         "title" : "Pi",
+  //         "assetName" : "AgentIcons\/Pi",
+  //         "id" : "pi",
+  //         "commandTemplate" : "pi -- {{prompt}}"
+  //       }
+  //     ],
+  //     "showTextBoxOnNewTerminals" : false,
+  //     "copyOnSelect" : false,
+  //     "autoResumeAgentSessions" : true,
+  //     "agentHibernation" : {
+  //       "maxLiveTerminals" : 12,
+  //       "idleSeconds" : 5,
+  //       "enabled" : false
+  //     },
+  //     "adaptiveDefaultTheme" : true,
+  //     "sessionContentAlignment" : "center",
+  //     "rendererRealization" : {
+  //       "maxWarmRenderers" : 1,
+  //       "idleSeconds" : 5,
+  //       "enabled" : true
+  //     },
+  //     "textBoxMaxLines" : 10,
+  //     "resumeCommands" : [
+  // 
+  //     ],
+  //     "focusTextBoxOnNewTerminals" : false,
+  //     "textBoxDefaultSubmitAction" : "text-entry"
+  //   },
+
+  //   "notifications" : {
+  //     "paneFlashDoubleBlink" : true,
+  //     "customSoundFilePath" : "",
+  //     "showInMenuBar" : true,
+  //     "paneFlash" : true,
+  //     "command" : "",
+  //     "dockBadge" : true,
+  //     "hooksMode" : "append",
+  //     "paneFlashThemeColor" : false,
+  //     "hooks" : [
+  // 
+  //     ],
+  //     "unreadPaneRing" : true,
+  //     "paneFlashOnTyping" : true,
+  //     "soundOverrides" : {
+  // 
+  //     },
+  //     "sound" : "default",
+  //     "paneFlashColor" : null
+  //   },
+
+  //   "sidebar" : {
+  //     "wrapWorkspaceTitles" : false,
+  //     "showNotificationMessage" : true,
+  //     "pathLastSegmentOnly" : false,
+  //     "openPullRequestLinksInCmuxBrowser" : true,
+  //     "showCloudDeviceIcons" : true,
+  //     "showCustomMetadata" : true,
+  //     "showAgentUsage" : false,
+  //     "stackBranchDirectory" : false,
+  //     "notificationMessageLineLimit" : 12,
+  //     "watchGitStatus" : true,
+  //     "beta" : {
+  //       "workspaceTodos" : {
+  //         "controls" : {
+  //           "enabled" : false
+  //         },
+  //         "checklistStyle" : "popover"
+  //       },
+  //       "conversations" : {
+  //         "enabled" : false
+  //       }
+  //     },
+  //     "showPullRequests" : true,
+  //     "showWorkspaceDescription" : true,
+  //     "hideAllDetails" : false,
+  //     "makePullRequestsClickable" : true,
+  //     "compactAgentStatus" : false,
+  //     "workspaceDescriptionColor" : null,
+  //     "showProgress" : true,
+  //     "showSSH" : true,
+  //     "showBranchDirectory" : true,
+  //     "showLog" : true,
+  //     "showPorts" : true,
+  //     "branchLayout" : "vertical",
+  //     "showAgentActivity" : true,
+  //     "openPortLinksInCmuxBrowser" : true,
+  //     "compactStatusIcons" : {
+  // 
+  //     }
+  //   },
+
+  //   "workspaceColors" : {
+  //     "subtleSelection" : false,
+  //     "colors" : {
+  //       "Red" : "#C0392B",
+  //       "Orange" : "#A04000",
+  //       "Magenta" : "#AD1457",
+  //       "Charcoal" : "#3E4B5E",
+  //       "Aqua" : "#0E6B8C",
+  //       "Indigo" : "#283593",
+  //       "Brown" : "#7B3F00",
+  //       "Teal" : "#006B6B",
+  //       "Amber" : "#7D6608",
+  //       "Crimson" : "#922B21",
+  //       "Olive" : "#4A5C18",
+  //       "Purple" : "#6A1B9A",
+  //       "Blue" : "#1565C0",
+  //       "Navy" : "#1A5276",
+  //       "Green" : "#196F3D",
+  //       "Rose" : "#880E4F"
+  //     },
+  //     "selectionColor" : null,
+  //     "notificationBadgeColor" : null,
+  //     "brightenInDarkMode" : true,
+  //     "indicatorStyle" : "leftRail"
+  //   },
+
+  //   "sidebarAppearance" : {
+  //     "tintOpacity" : 0.17999999999999999,
+  //     "darkModeTintColor" : null,
+  //     "matchTerminalBackground" : true,
+  //     "lightModeTintColor" : null,
+  //     "tintColor" : "#000000"
+  //   },
+
+  //   "automation" : {
+  //     "claudeBinaryPath" : "",
+  //     "claudeCodeIntegration" : true,
+  //     "ampIntegration" : true,
+  //     "socketControlMode" : "cmuxOnly",
+  //     "kiroNotificationLevel" : "standard",
+  //     "portBase" : 9100,
+  //     "ripgrepBinaryPath" : "",
+  //     "geminiIntegration" : true,
+  //     "codexIntegration" : true,
+  //     "cursorIntegration" : true,
+  //     "piIntegration" : true,
+  //     "suppressSubagentNotifications" : true,
+  //     "portRange" : 10,
+  //     "socketPassword" : "",
+  //     "kiroIntegration" : true
+  //   },
+
+  //   "browser" : {
+  //     "insecureHttpHostsAllowedInEmbeddedBrowser" : [
+  //       "localhost",
+  //       "*.localhost",
+  //       "127.0.0.1",
+  //       "::1",
+  //       "0.0.0.0",
+  //       "*.localtest.me"
+  //     ],
+  //     "urlAllowlist" : [
+  //       "localhost",
+  //       "*.localhost",
+  //       "127.0.0.1",
+  //       "::1",
+  //       "0.0.0.0",
+  //       "*.localtest.me"
+  //     ],
+  //     "showLinkHoverURL" : true,
+  //     "discardHiddenWebViews" : true,
+  //     "showSearchSuggestions" : true,
+  //     "autoRestoreUnloadedPages" : true,
+  //     "showImportHintOnBlankTabs" : true,
+  //     "theme" : "system",
+  //     "reactGrabVersion" : "0.1.29",
+  //     "hostsToOpenInEmbeddedBrowser" : [
+  // 
+  //     ],
+  //     "defaultSearchEngine" : "google",
+  //     "interceptTerminalOpenCommandInCmuxBrowser" : true,
+  //     "hiddenWebViewMemoryBudgetMB" : 2048,
+  //     "openTerminalLinksInCmuxBrowser" : true,
+  //     "customSearchEngineName" : "",
+  //     "defaultZoomLevel" : 1,
+  //     "customSearchEngineURLTemplate" : "https:\/\/www.google.com\/search?q={query}",
+  //     "hiddenWebViewDiscardMode" : "budget",
+  //     "hiddenWebViewDiscardDelaySeconds" : 300,
+  //     "askWhereToSaveDownloads" : false,
+  //     "urlsToAlwaysOpenExternally" : [
+  // 
+  //     ]
+  //   },
+
+  //   "mobile" : {
+  //     "browserTunnel" : {
+  //       "allowOtherHosts" : false
+  //     },
+  //     "artifactFolderAccess" : "subtree"
+  //   },
+
+  //   "markdown" : {
+  //     "maxWidth" : 980,
+  //     "fontSize" : 15,
+  //     "fontFamily" : ""
+  //   },
+
+  //   "fileEditor" : {
+  //     "syntaxHighlighting" : true,
+  //     "wordWrap" : false,
+  //     "lineNumbers" : true,
+  //     "indentGuides" : true,
+  //     "tabWidth" : 4,
+  //     "currentLineHighlight" : true
+  //   },
+
+  //   "fileExplorer" : {
+  //     "doubleClickAction" : "preview"
+  //   },
+
+  //   "diffViewer" : {
+  //     "defaultLayout" : "unified"
+  //   },
+
+  //   "shortcuts" : {
+  //     "bindings" : {
+  //       "focusRightSidebar" : "cmd+shift+e",
+  //       "canvasZoomIn" : "cmd+opt+=",
+  //       "splitRight" : "cmd+d",
+  //       "newWindow" : "cmd+shift+n",
+  //       "canvasRevealFocusedPane" : "cmd+ctrl+r",
+  //       "moveSurfaceToPaneDown" : "cmd+shift+opt+↓",
+  //       "browserZoomReset" : "cmd+0",
+  //       "focusHistoryForward" : "cmd+]",
+  //       "prevSurface" : "cmd+shift+[",
+  //       "jumpToUnread" : "cmd+shift+u",
+  //       "openFolder" : "cmd+o",
+  //       "editWorkspaceDescription" : "cmd+opt+e",
+  //       "toggleFileEditorWordWrap" : "opt+z",
+  //       "moveSurfaceToPaneRight" : "cmd+shift+opt+→",
+  //       "markAllNotificationsRead" : "",
+  //       "reloadConfiguration" : "cmd+shift+,",
+  //       "toggleSidebar" : "cmd+b",
+  //       "jumpToLastPrompt" : "cmd+shift+b",
+  //       "findInDirectory" : "cmd+shift+f",
+  //       "diffViewerPreviousFile" : [
+  //         "[",
+  //         "f"
+  //       ],
+  //       "newTab" : "cmd+n",
+  //       "agentInbox" : "cmd+shift+i",
+  //       "diffViewerScrollToTop" : [
+  //         "g",
+  //         "g"
+  //       ],
+  //       "newLocalWorkspace" : "cmd+opt+ctrl+n",
+  //       "markdownZoomReset" : "cmd+0",
+  //       "diffViewerScrollUpEmacs" : "ctrl+p",
+  //       "focusLeft" : "cmd+opt+←",
+  //       "toggleBrowserDesignMode" : "cmd+opt+ctrl+d",
+  //       "findNext" : "cmd+g",
+  //       "newBrowserWorkspace" : "cmd+opt+n",
+  //       "diffViewerNextFile" : [
+  //         "]",
+  //         "f"
+  //       ],
+  //       "focusNextPane" : "",
+  //       "fileExplorerOpenSelection" : "return",
+  //       "canvasAlignBottom" : "",
+  //       "canvasDistributeVertically" : "",
+  //       "globalSearch" : "cmd+opt+f",
+  //       "prevSidebarTab" : "cmd+ctrl+[",
+  //       "diffViewerScrollUp" : "k",
+  //       "commandPaletteNext" : "ctrl+n",
+  //       "commandPalette" : "cmd+shift+p",
+  //       "focusDown" : "cmd+opt+↓",
+  //       "simulatorToggleSoftwareKeyboard" : "cmd+k",
+  //       "markdownZoomOut" : "cmd+-",
+  //       "diffViewerOpenFileSearch" : "\/",
+  //       "hideFind" : "cmd+shift+opt+f",
+  //       "increaseWorkspaceTerminalFontSize" : "cmd+ctrl+=",
+  //       "canvasOverview" : "cmd+ctrl+o",
+  //       "resetWorkspaceTerminalFontSize" : "cmd+ctrl+0",
+  //       "browserZoomIn" : "cmd+=",
+  //       "attachTextBoxFile" : "cmd+shift+opt+a",
+  //       "canvasTidy" : "cmd+ctrl+t",
+  //       "openDiffViewer" : "cmd+shift+ctrl+d",
+  //       "resize-pane-up" : "shift+ctrl+k",
+  //       "openSettings" : "cmd+,",
+  //       "simulatorRotateRight" : "cmd+→",
+  //       "showHideAllWindows" : "cmd+opt+ctrl+.",
+  //       "closeWindow" : "cmd+ctrl+w",
+  //       "sizeTerminalToMyWindow" : "cmd+opt+ctrl+=",
+  //       "browserZoomOut" : "cmd+-",
+  //       "showWindowHints" : "cmd+j",
+  //       "openTeamPicker" : "cmd+shift+opt+t",
+  //       "focusPaneByNumber" : "cmd+ctrl+1",
+  //       "renameWorkspace" : "cmd+shift+r",
+  //       "equalizeSplits" : "cmd+shift+ctrl+=",
+  //       "canvasAlignTop" : "",
+  //       "focusHistoryBack" : "cmd+[",
+  //       "canvasEqualizeHeights" : "",
+  //       "nextSidebarTabInGroup" : "",
+  //       "markWorkspaceDone" : "cmd+;",
+  //       "markdownZoomIn" : "cmd+=",
+  //       "closeOtherTabsInPane" : "cmd+opt+t",
+  //       "showNotifications" : "cmd+i",
+  //       "nextSidebarTab" : "cmd+ctrl+]",
+  //       "canvasEqualizeWidths" : "",
+  //       "newWorkspaceGroup" : "cmd+ctrl+g",
+  //       "diffViewerScrollToBottom" : "shift+g",
+  //       "toggleTerminalCopyMode" : "cmd+shift+m",
+  //       "showBrowserJavaScriptConsole" : "cmd+opt+c",
+  //       "browserForward" : "cmd+]",
+  //       "browserReload" : "cmd+r",
+  //       "find" : "cmd+f",
+  //       "simulatorRotateLeft" : "cmd+←",
+  //       "canvasAlignRight" : "",
+  //       "toggleSplitZoom" : "cmd+shift+return",
+  //       "moveSurfaceToPaneUp" : "cmd+shift+opt+↑",
+  //       "focusRight" : "cmd+opt+→",
+  //       "canvasDistributeHorizontally" : "",
+  //       "nextSurface" : "cmd+shift+]",
+  //       "cycleWorkspaceStatus" : "cmd+shift+;",
+  //       "moveSurfaceRight" : "cmd+shift+opt+]",
+  //       "reopenClosedWorkspace" : "",
+  //       "canvasZoomReset" : "cmd+0",
+  //       "toggleCanvasLayout" : "cmd+ctrl+c",
+  //       "focusBrowserAddressBar" : "cmd+l",
+  //       "diffViewerScrollDown" : "j",
+  //       "goToWorkspace" : "cmd+p",
+  //       "quit" : "cmd+q",
+  //       "moveSurfaceLeft" : "cmd+shift+opt+[",
+  //       "moveSurfaceToPreviousPane" : "cmd+shift+ctrl+[",
+  //       "selectSurfaceByNumber" : "ctrl+1",
+  //       "moveWorkspaceUp" : "cmd+opt+ctrl+[",
+  //       "focusTextBoxInput" : "cmd+shift+a",
+  //       "resize-pane-down" : "shift+ctrl+j",
+  //       "fileExplorerOpenSelectionFinderAlias" : "cmd+↓",
+  //       "newPaneAutoLayout" : "cmd+ctrl+n",
+  //       "closeTab" : "cmd+w",
+  //       "browserBack" : "cmd+[",
+  //       "prevSidebarTabInGroup" : "",
+  //       "splitBrowserRight" : "cmd+opt+d",
+  //       "clearAllNotifications" : "",
+  //       "toggleReactGrab" : "cmd+shift+g",
+  //       "diffViewerPreviousHunk" : "p",
+  //       "saveLayoutTemplate" : "cmd+ctrl+s",
+  //       "clearScreenKeepScrollback" : "cmd+shift+k",
+  //       "newSurface" : "cmd+t",
+  //       "sendFeedback" : "",
+  //       "moveSurfaceToPaneLeft" : "cmd+shift+opt+←",
+  //       "newCloudMachine" : "cmd+shift+y",
+  //       "focusHistoryLast" : "",
+  //       "reopenClosedBrowserPanel" : "cmd+shift+t",
+  //       "openBrowser" : "cmd+shift+l",
+  //       "diffViewerScrollHalfPageUp" : "ctrl+u",
+  //       "saveFilePreview" : "cmd+s",
+  //       "toggleUnread" : "cmd+opt+u",
+  //       "browserHardReload" : "cmd+shift+r",
+  //       "toggleBrowserFocusMode" : "cmd+opt+return",
+  //       "splitDown" : "cmd+shift+d",
+  //       "triggerFlash" : "cmd+shift+h",
+  //       "focusPreviousPane" : "",
+  //       "simulatorHome" : "cmd+shift+h",
+  //       "resize-pane-left" : "shift+ctrl+h",
+  //       "markOldestUnreadAndJumpNext" : "cmd+ctrl+u",
+  //       "useSelectionForFind" : "cmd+e",
+  //       "toggleFocusedWorkspaceGroupCollapsed" : "cmd+ctrl+.",
+  //       "diffViewerNextHunk" : "n",
+  //       "groupSelectedWorkspaces" : "cmd+shift+g",
+  //       "focusSidebar" : "cmd+ctrl+e",
+  //       "cycleTextBoxSubmitAction" : "shift+tab",
+  //       "findPrevious" : "cmd+opt+g",
+  //       "diffViewerToggleViewed" : "v",
+  //       "reopenPreviousSession" : "cmd+shift+o",
+  //       "closeWorkspace" : "cmd+shift+w",
+  //       "toggleBrowserDeveloperTools" : "cmd+opt+i",
+  //       "toggleFileExplorer" : "cmd+opt+b",
+  //       "pasteLastScreenshot" : "",
+  //       "newCloudWorkspace" : "cmd+y",
+  //       "commandPalettePrevious" : "ctrl+p",
+  //       "toggleChecklistItemComplete" : "cmd+return",
+  //       "moveSurfaceToNextPane" : "cmd+shift+ctrl+]",
+  //       "renameTab" : "cmd+r",
+  //       "canvasZoomOut" : "cmd+opt+-",
+  //       "decreaseWorkspaceTerminalFontSize" : "cmd+ctrl+-",
+  //       "selectWorkspaceByNumber" : "cmd+1",
+  //       "sendCtrlFToTerminal" : "",
+  //       "focusUp" : "cmd+opt+↑",
+  //       "toggleFullScreen" : "cmd+ctrl+f",
+  //       "canvasAlignLeft" : "",
+  //       "diffViewerScrollDownEmacs" : "ctrl+n",
+  //       "splitBrowserDown" : "cmd+shift+opt+d",
+  //       "diffViewerScrollHalfPageDown" : "ctrl+d",
+  //       "resize-pane-right" : "shift+ctrl+l",
+  //       "moveWorkspaceDown" : "cmd+opt+ctrl+]",
+  //       "simulatorToggleAppearance" : "cmd+shift+a"
+  //     }
+  //   },
+  "app": {
+    "accentColor": "cmux"
+  },
+  "sleepyMode": {
+    "mascot": "cmux"
+  },
+}

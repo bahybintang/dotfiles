@@ -1,3 +1,4 @@
 **/.zsh_secrets
 tmux/sidebar/sidebar
 tmux/sidebar/tmux-sidebar
+cmux/.config/cmux/*.lock

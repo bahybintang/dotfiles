@@ -443,6 +443,7 @@ install_gui_apps() {
   is_macos || return 0
   header "GUI Apps (macOS)"
   cask ghostty
+  cask cmux
   cask alacritty
   cask raycast
   cask rectangle-pro

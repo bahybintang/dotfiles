@@ -13,6 +13,7 @@ Personal dotfiles for macOS and Linux, managed with [GNU Stow](https://www.gnu.o
 | `git` | Git config, aliases, work profiles |
 | `alacritty` | Alacritty terminal |
 | `ghostty` | Ghostty terminal |
+| `cmux` | cmux terminal (also reads the Ghostty config) |
 | `oh-my-posh` | Shell prompt theme |
 | `shell_gpt` | shell-gpt config |
 | `terraform` | Terraform plugin cache |
