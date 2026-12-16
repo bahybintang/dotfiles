@@ -1,4 +1,5 @@
 **/.zsh_secrets
 tmux/sidebar/sidebar
 tmux/sidebar/tmux-sidebar
-cmux/.config/cmux/*.lock
+# cmux rewrites this with machine-specific state (resume commands, signatures).
+cmux/.config/cmux/
